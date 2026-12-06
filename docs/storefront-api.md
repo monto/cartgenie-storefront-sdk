@@ -315,7 +315,9 @@ For non-stripe gateways: `dummy` → a plain test-card form; `offline` → optio
 | Start with PayPal before the headless checkout form | Use PayPal Buttons with CartGenie's Express callbacks. See [PayPal Express in a headless storefront](#paypal-express-in-a-headless-storefront). |
 | Start with a wallet or PayPal on Webflow | Use the CartGenie Express Payments component on a Webflow checkout page or in its cart modal. The component owns the Stripe and PayPal express callbacks. [CartGenie Express Payments guide](https://help.cartgenie.com/en/articles/148-adding-express-payment-options-to-your-store) |
 
-`express_payment_methods` may contain `apple_pay`, `google_pay` and `paypal_express`, or be empty. Check this list before offering an express button. For the regular headless payment form, use `checkout.paymentOptions()`. Use the browser capability probe before offering a wallet. The gateway response can also list `paypal_express` as a method. For the regular headless payment form, omit that entry and show the standard `paypal` method when available. Use a separate button for the PayPal Express integration below. A headless product-page buy button can add the selected variant to a cart and take the shopper through the [checkout sequence](#checkout-sequence).
+`express_payment_methods` may contain `apple_pay`, `google_pay` and `paypal_express`, or be empty. Check this list before offering an express button. For the regular headless payment form, use `checkout.paymentOptions()`. Use the browser capability probe before offering a wallet. The gateway response can also list `paypal_express` as a method. For the regular headless payment form, omit that entry and show the standard `paypal` method when available. Use a separate button for the PayPal Express integration below.
+
+Start Express Checkout from a cart or checkout view with an active, nonempty cart. From a product page, add the selected variant to the cart before starting the same flow. Use that cart's GUID for each payment callback and the final Place Order request. Check the resulting cart's `express_payment_methods` before showing the button.
 
 ### Apple Pay and Google Pay in headless checkout
 
@@ -334,7 +336,7 @@ Use an HTTPS origin [registered with Stripe](https://docs.stripe.com/payments/pa
 All three callbacks use the Storefront API key on the active cart under `POST /cart/{cart}/stripe-express-callbacks/{action}`.
 
 - `payment-request` takes `wallet_type: 'apple_pay'` or `wallet_type: 'google_pay'` and returns Stripe's request options with shipping address collection enabled.
-- `shipping-address-change` takes `shipping_address` from the wallet. Pass the returned `stripe_data` to the event's `updateWith()` to display the available rates and quote.
+- `shipping-address-change` takes `shipping_address` from the wallet. CartGenie resolves the address's tax and shipping jurisdictions and calculates the available rates and total. Pass the returned `stripe_data` to the event's `updateWith()`. The wallet can supply a partial address for this quote and a full address when the shopper confirms.
 - `shipping-option-change` takes the selected `shipping_option_id`. Pass `stripe_data` from this response to `updateWith()` to show the new total.
 
 Load Stripe.js and add a button for the wallet you want to offer. The example takes the initialized `cartgenie` client, its Storefront API key and base URL including `/api`, and the two-letter country of the connected Stripe account. Pass your button and UI callbacks as `button`, `showQuote(checkout)`, `showError(message)` and `showOrder(result)`. The cart should already contain the items to purchase.
@@ -535,6 +537,8 @@ await mountWalletExpress({
 
 Use `showQuote` to update every order summary from the callback's checkout data. The submitted `displayed_total` comes from the wallet's latest quote in minor units. If the payment requires 3-D Secure, finish the wallet sheet and follow `payment.redirect_url`. Handle the return using the [Place Order redirect flow](#place-order). If submission times out, check the payment result before opening another payment sheet.
 
+Keep the cart items and coupon fixed while the wallet sheet is open. If a change to quantity, availability, or discount makes the quote stale before submission, discard the quote and ask the shopper to reopen the wallet on the refreshed cart. Place Order revalidates stock and discounts. If it returns a stock, coupon, or total error, complete the wallet event with `fail`, refresh the order summary from CartGenie, and show the updated quote for confirmation. If checkout submission already started, check its result before retrying.
+
 ### How the Webflow Express Payments component handles shipping
 
 - On Stripe's `shippingaddresschange` event, the component sends the wallet address to CartGenie. CartGenie resolves the jurisdiction and postal code, updates the cart for the quote and returns the applicable shipping options and recalculated total. Address details can be limited until wallet confirmation. The component passes the returned options and total to `updateWith()`, using the server's amounts in minor units. The callback reports an address the store cannot ship to. [Payment Request address changes](https://www.w3.org/TR/payment-request/#shipping-address-changed-algorithm)
@@ -556,11 +560,15 @@ This flow was verified in PayPal Sandbox with a shippable one-time order, includ
 
 Keep the Express button separate from the regular payment options. The example assumes the app has already initialized `cartgenie` with its Storefront API key and base URL and added items to the cart.
 
+After `on-approve`, use its `totals` to refresh every visible order summary, including the sidebar and the review form. Use the formatted subtotal, discount, shipping, tax and total for the display. Use `totals.total` in minor units for `displayed_total` on final submission. The example renders the review total and calls `showQuote(totals)` so the storefront can refresh its other summaries.
+
+Set `phoneCollectionEnabled: true` for a store with PayPal Express phone collection (`paypal_express_phone`) enabled. Collect any missing phone during review and submit it as top-level `phone`. The field is optional.
+
 ```html
 <div id="paypal-express"></div>
 <form id="paypal-express-review" hidden>
   <p id="paypal-express-total"></p>
-  <label>Phone <input name="phone" type="tel" autocomplete="tel"></label>
+  <label id="paypal-express-phone" hidden>Phone <input name="phone" type="tel" autocomplete="tel"></label>
   <button type="submit">Complete checkout</button>
 </form>
 <p id="paypal-express-status" role="status"></p>
@@ -569,7 +577,9 @@ Keep the Express button separate from the regular payment options. The example a
 ```js
 import { loadScript } from '@paypal/paypal-js';
 
-async function mountPayPalExpress({ cartgenie, apiKey, baseUrl, environment }) {
+async function mountPayPalExpress({
+  cartgenie, apiKey, baseUrl, environment, phoneCollectionEnabled = false, showQuote,
+}) {
   const { data: cart } = await cartgenie.checkout.get();
   if (!cart.express_payment_methods?.includes('paypal_express')) return;
 
@@ -581,6 +591,8 @@ async function mountPayPalExpress({ cartgenie, apiKey, baseUrl, environment }) {
 
   const buttonsContainer = document.querySelector('#paypal-express');
   const review = document.querySelector('#paypal-express-review');
+  const phoneField = document.querySelector('#paypal-express-phone');
+  phoneField.hidden = !phoneCollectionEnabled;
   const total = document.querySelector('#paypal-express-total');
   const status = document.querySelector('#paypal-express-status');
   const submit = review.querySelector('button[type="submit"]');
@@ -627,6 +639,7 @@ async function mountPayPalExpress({ cartgenie, apiKey, baseUrl, environment }) {
       attemptKey = crypto.randomUUID();
       const { totals } = approval;
       total.textContent = `Total ${totals.formatted_total} · Shipping ${totals.formatted_shipping_total} · Tax ${totals.formatted_tax_total}`;
+      showQuote?.(totals);
       status.textContent = 'PayPal approved. Review and complete checkout.';
       buttonsContainer.hidden = true;
       review.hidden = false;
@@ -645,7 +658,7 @@ async function mountPayPalExpress({ cartgenie, apiKey, baseUrl, environment }) {
     submit.disabled = true;
 
     const { payload, paypal: approvedPayPal, totals } = approval;
-    const phone = review.elements.namedItem('phone').value.trim();
+    const phone = phoneCollectionEnabled ? review.elements.namedItem('phone').value.trim() : '';
     try {
       const result = await cartgenie.checkout.placeOrder({
         ...payload,
@@ -668,7 +681,10 @@ async function mountPayPalExpress({ cartgenie, apiKey, baseUrl, environment }) {
 }
 
 // Use the same apiKey and baseUrl passed to the SDK, including /api.
-await mountPayPalExpress({ cartgenie, apiKey, baseUrl, environment: 'sandbox' });
+await mountPayPalExpress({
+  cartgenie, apiKey, baseUrl, environment: 'sandbox',
+  phoneCollectionEnabled: false,
+});
 ```
 
 Keep the approved address and shipping method from the callback payload. Collect any remaining checkout fields on the storefront before final submit. When CartGenie defers authorization, the approval response can have a null `paypal.authorisation.id`. CartGenie uses its persisted PayPal order to authorize and capture during Place Order. Use the same idempotency key when retrying the same final submit after a timeout. The order is complete when Place Order reports `payment.state === 'success'`.
