@@ -301,7 +301,7 @@ Render each available `data.methods` entry using its `label`. Send the gateway's
 Related cart fields (informational — the render source is `data.methods` above):
 
 - `checkout.enabled_payment_methods` — the store's configured set (e.g. may list `ideal`, `bancontact` that don't apply to a US/USD cart). Broader than `data.methods`; use `data.methods` for what to actually offer.
-- `express_payment_methods` (top level of the cart) lists candidates for the built-in Express Payments component. See [Express checkout](#express-checkout) for how to interpret it.
+- `express_payment_methods` (top level of the cart) lists the cart's eligible express payment methods. See [Express checkout](#express-checkout) for how to interpret it.
 
 For non-stripe gateways: `dummy` → a plain test-card form; `offline` → options from its `data`, send `offline_payment_method`; `paypal` → the PayPal redirect flow.
 
@@ -311,10 +311,11 @@ For non-stripe gateways: `dummy` → a plain test-card form; `offline` → optio
 | --- | --- |
 | Pay with Apple Pay or Google Pay after entering checkout details | Use `checkout.paymentOptions()`, filter with `probeWalletSupport()` and pay with `payWithWallet()`. A button above the form can open the same wallet payment once the checkout details are ready. |
 | Pay with PayPal after entering checkout details | Submit Place Order with the PayPal option's `gateway` and follow `payment.redirect_url`. |
+| Start with Apple Pay or Google Pay and select shipping in the wallet | Use the [headless wallet Express example](#apple-pay-and-google-pay-express-in-a-headless-storefront). |
 | Start with PayPal before the headless checkout form | Use PayPal Buttons with CartGenie's Express callbacks. See [PayPal Express in a headless storefront](#paypal-express-in-a-headless-storefront). |
 | Start with a wallet or PayPal on Webflow | Use the CartGenie Express Payments component on a Webflow checkout page or in its cart modal. The component owns the Stripe and PayPal express callbacks. [CartGenie Express Payments guide](https://help.cartgenie.com/en/articles/148-adding-express-payment-options-to-your-store) |
 
-`express_payment_methods` may contain `apple_pay`, `google_pay` and `paypal_express`, or be empty. It reflects CartGenie's eligibility for the built-in component. For headless checkout, use the available methods from `checkout.paymentOptions()` and the browser's wallet capability probe to decide what to offer. The gateway response can also list `paypal_express` as a method. For the regular headless payment form, omit that entry and show the standard `paypal` method when available. Use a separate button for the PayPal Express integration below. A headless product-page buy button can add the selected variant to a cart and take the shopper through the [checkout sequence](#checkout-sequence).
+`express_payment_methods` may contain `apple_pay`, `google_pay` and `paypal_express`, or be empty. Check this list before offering an express button. For the regular headless payment form, use `checkout.paymentOptions()`. Use the browser capability probe before offering a wallet. The gateway response can also list `paypal_express` as a method. For the regular headless payment form, omit that entry and show the standard `paypal` method when available. Use a separate button for the PayPal Express integration below. A headless product-page buy button can add the selected variant to a cart and take the shopper through the [checkout sequence](#checkout-sequence).
 
 ### Apple Pay and Google Pay in headless checkout
 
@@ -323,6 +324,216 @@ For non-stripe gateways: `dummy` → a plain test-card form; `offline` → optio
 3. Call `payWithWallet()` in the button's click handler. It can fill an empty top-level customer name or email and pass the Stripe PaymentMethod ID to Place Order. Supply the required `billing_address`, `shipping_address` and selected `shipping_method` in the order input as applicable. The helper handles `paymentmethod` and cancellation. Setting `requestShipping: true` only asks Stripe for a shipping address. It leaves address persistence, shipping events and repricing outside the helper.
 
 Treat the wallet amount as a quote for the cart and shipping selection at the time the sheet opened. If you detect a cart, stock or coupon change while the sheet is open, mark the quote stale. Have your `payWithWallet()` callback reject a stale quote before it calls `checkout.placeOrder()`. The helper closes the sheet with a failure status. If Place Order already started, check its result before starting another attempt. Place Order checks stock server-side. If checkout reports unavailable stock, an invalid coupon or a changed total, show the error. Refresh the cart, shipping choice and payment options, then show the updated CartGenie total for the shopper to confirm.
+
+### Apple Pay and Google Pay Express in a headless storefront
+
+For a shippable cart, this flow opens Apple Pay or Google Pay before the shopper fills out the address form. The wallet supplies the address and selected rate. CartGenie calculates the shipping options, tax and total, and the storefront passes those quotes back to the wallet.
+
+Use an HTTPS origin [registered with Stripe](https://docs.stripe.com/payments/payment-methods/pmd-registration) for the connected account. Use the registered sandbox origin and [a supported browser with the selected wallet set up](https://docs.stripe.com/stripe-js/elements/payment-request-button?client=html#test-your-integration). This example uses Stripe's legacy [Payment Request interface](https://docs.stripe.com/stripe-js/elements/payment-request-button?client=html), the interface used by the built-in Webflow Express component. The Google Pay variant was verified end to end in Stripe Sandbox, including a delivery-rate change, 3-D Secure and the captured amount on the saved order. Verify the Apple Pay payment on a compatible device with [Apple Wallet set up for Stripe testing](https://docs.stripe.com/apple-pay?platform=web#test-apple-pay).
+
+All three callbacks use the Storefront API key on the active cart under `POST /cart/{cart}/stripe-express-callbacks/{action}`.
+
+- `payment-request` takes `wallet_type: 'apple_pay'` or `wallet_type: 'google_pay'` and returns Stripe's request options with shipping address collection enabled.
+- `shipping-address-change` takes `shipping_address` from the wallet. Pass the returned `stripe_data` to the event's `updateWith()` to display the available rates and quote.
+- `shipping-option-change` takes the selected `shipping_option_id`. Pass `stripe_data` from this response to `updateWith()` to show the new total.
+
+Load Stripe.js and add a button for the wallet you want to offer. The example takes the initialized `cartgenie` client, its Storefront API key and base URL including `/api`, and the two-letter country of the connected Stripe account. Pass your button and UI callbacks as `button`, `showQuote(checkout)`, `showError(message)` and `showOrder(result)`. The cart should already contain the items to purchase.
+
+```html
+<button id="wallet-express" type="button" hidden>Pay with wallet</button>
+<p id="wallet-status" role="status"></p>
+```
+
+```js
+function walletOrderAddress(address, name, email, phone, quotedJurisdiction) {
+  const country = address?.country?.toLowerCase();
+  if (!country || !name || !email) throw new Error('The wallet omitted required address details.');
+
+  const state = address.state ?? address.region;
+  const region = quotedJurisdiction?.startsWith(country + '-')
+    ? quotedJurisdiction
+    : state ? country + '-' + state.toLowerCase() : undefined;
+
+  return {
+    full_name: name, email, phone, country, region, state, city: address.city,
+    line_one: address.line1 ?? address.addressLine?.[0] ?? '',
+    line_two: address.line2 ?? address.addressLine?.[1] ?? '',
+    zip: address.postal_code ?? address.postalCode,
+  };
+}
+
+async function mountWalletExpress({
+  cartgenie, apiKey, baseUrl, stripeCountry, walletType, button, showQuote, showError, showOrder,
+}) {
+  const wallets = {
+    apple_pay: { label: 'Apple Pay', capability: 'applePay', other: 'googlePay' },
+    google_pay: { label: 'Google Pay', capability: 'googlePay', other: 'applePay' },
+  };
+  if (!Object.hasOwn(wallets, walletType)) throw new Error('Choose apple_pay or google_pay.');
+  const wallet = wallets[walletType];
+
+  button.hidden = true;
+  const { data: cart } = await cartgenie.checkout.get();
+  if (!cart.checkout?.has_shipping || !cart.express_payment_methods?.includes(walletType)) return;
+
+  const gateways = await cartgenie.checkout.paymentMethods();
+  const gateway = gateways.find(({ type }) => type === 'stripe');
+  if (!gateway?.data?.publishable_key) throw new Error('Stripe is unavailable for this cart.');
+
+  const stripe = Stripe(gateway.data.publishable_key, { stripeAccount: gateway.data.account_id });
+  const callbacks = baseUrl.replace(/\/$/, '') + '/cart/' + encodeURIComponent(cart.guid) + '/stripe-express-callbacks';
+
+  async function post(action, body) {
+    const response = await fetch(callbacks + '/' + action, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        Authorization: 'Bearer ' + apiKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+    const json = await response.json();
+    if (!response.ok) throw new Error(json.message ?? 'CartGenie could not update checkout.');
+    return json;
+  }
+
+  const { data } = await post('payment-request', { wallet_type: walletType });
+  const request = stripe.paymentRequest({
+    ...data.options,
+    country: stripeCountry.toUpperCase(),
+    requestPayerName: true,
+    disableWallets: ['link', 'browserCard', wallet.other],
+  });
+  if (!(await request.canMakePayment())?.[wallet.capability]) return;
+
+  let quote;
+  let revision = 0;
+  let attemptKey;
+  let submitting = false;
+
+  async function updateShipping(event, action, body) {
+    const currentRevision = ++revision;
+    quote = undefined;
+    let response;
+    try {
+      response = await post(action, body);
+    } catch (error) {
+      event.updateWith({ status: 'fail' });
+      showError(error.message);
+      return;
+    }
+    if (currentRevision !== revision || !response.stripe_data) {
+      event.updateWith({ status: 'fail' });
+      return;
+    }
+    event.updateWith(response.stripe_data);
+    if (response.stripe_data.status === 'success') {
+      quote = response;
+      showQuote(response.data.checkout);
+    }
+  }
+
+  request.on('shippingaddresschange', event => updateShipping(event, 'shipping-address-change', {
+    shipping_address: event.shippingAddress,
+  }));
+  request.on('shippingoptionchange', event => updateShipping(event, 'shipping-option-change', {
+    shipping_option_id: event.shippingOption.id,
+  }));
+
+  request.on('paymentmethod', async event => {
+    if (!attemptKey || submitting) {
+      event.complete('fail');
+      return;
+    }
+    submitting = true;
+    let result;
+    try {
+      const checkout = quote?.data?.checkout;
+      const selectedRate = event.shippingOption?.id;
+      if (!checkout || !selectedRate || String(checkout.shipping_method?.id ?? checkout.shipping_method) !== selectedRate) {
+        throw new Error('The selected rate no longer matches the wallet quote.');
+      }
+
+      const billing = event.paymentMethod.billing_details;
+      const name = event.payerName || billing.name || event.shippingAddress?.recipient;
+      const email = event.payerEmail || billing.email;
+      result = await cartgenie.checkout.placeOrder({
+        payment_method: 'stripe',
+        stripe_payment_method: event.paymentMethod.id,
+        customer_name: name,
+        customer_email: email,
+        shipping_method: selectedRate,
+        shipping_address: {
+          ...walletOrderAddress(event.shippingAddress, event.shippingAddress?.recipient || name,
+            email, event.shippingAddress?.phone || event.payerPhone, checkout.shipping_jurisdiction),
+          confirmed: true,
+        },
+        billing_address: walletOrderAddress(billing.address, billing.name || name,
+          billing.email || email, billing.phone || event.payerPhone),
+        displayed_total: quote.stripe_data.total.amount,
+      }, { idempotencyKey: attemptKey });
+    } catch (error) {
+      event.complete('fail');
+      showError(error.message);
+      return;
+    }
+
+    if (result.payment?.state === 'redirect' && result.payment.redirect_url) {
+      event.complete('success');
+      window.location.assign(result.payment.redirect_url);
+    } else if (result.payment?.state === 'success') {
+      event.complete('success');
+      showOrder(result);
+    } else {
+      event.complete('fail');
+      showError(result.payment?.message ?? 'Payment did not complete.');
+    }
+  });
+
+  request.on('cancel', () => {
+    if (submitting) return;
+    revision++;
+    quote = undefined;
+    button.disabled = false;
+  });
+  button.onclick = () => {
+    revision++;
+    quote = undefined;
+    attemptKey = crypto.randomUUID();
+    button.disabled = true;
+    try {
+      request.show();
+    } catch (error) {
+      button.disabled = false;
+      showError(error.message);
+    }
+  };
+  button.textContent = wallet.label;
+  button.hidden = false;
+}
+```
+
+Set `walletType` to `apple_pay` for Apple Pay or `google_pay` for Google Pay. Mount one wallet button for this example. The browser capability check controls its visibility. Apple Pay uses `requestPayerName: true` to request the payer's billing address. Set `stripeCountry` to the country of the connected Stripe account.
+
+```js
+const status = document.querySelector('#wallet-status');
+await mountWalletExpress({
+  cartgenie, apiKey, baseUrl, stripeCountry, walletType: 'apple_pay',
+  button: document.querySelector('#wallet-express'),
+  showQuote: checkout => {
+    status.textContent = [
+      'Shipping ' + checkout.formatted_shipping_total,
+      'Tax ' + checkout.formatted_tax_total,
+      'Total ' + checkout.formatted_total,
+    ].join(' · ');
+  },
+  showError: message => { status.textContent = message; },
+  showOrder: order => { status.textContent = 'Order placed ' + order.order_name; },
+});
+```
+
+Use `showQuote` to update every order summary from the callback's checkout data. The submitted `displayed_total` comes from the wallet's latest quote in minor units. If the payment requires 3-D Secure, finish the wallet sheet and follow `payment.redirect_url`. Handle the return using the [Place Order redirect flow](#place-order). If submission times out, check the payment result before opening another payment sheet.
 
 ### How the Webflow Express Payments component handles shipping
 
