@@ -339,7 +339,7 @@ All three callbacks use the Storefront API key on the active cart under `POST /c
 - `shipping-address-change` takes `shipping_address` from the wallet. CartGenie resolves the address's tax and shipping jurisdictions and calculates the available rates and total. Pass the returned `stripe_data` to the event's `updateWith()`. The wallet can supply a partial address for this quote and a full address when the shopper confirms.
 - `shipping-option-change` takes the selected `shipping_option_id`. Pass `stripe_data` from this response to `updateWith()` to show the new total.
 
-Load Stripe.js and add a button for the wallet you want to offer. The example takes the initialized `cartgenie` client, its Storefront API key and base URL including `/api`, and the two-letter country of the connected Stripe account. Pass your button and UI callbacks as `button`, `showQuote(checkout)`, `showError(message)` and `showOrder(result)`. The cart should already contain the items to purchase.
+Load Stripe.js and add a button for the wallet you want to offer. The example takes the initialized `cartgenie` client, its Storefront API key and base URL including `/api`, and the two-letter country of the connected Stripe account. Pass your button and UI callbacks as `button`, `showQuote(checkout)`, `showError(message)` and `showOrder(result)`. You can also pass `checkPayment(attempt)` to check an unconfirmed checkout. The cart should already contain the items to purchase.
 
 ```html
 <button id="wallet-express" type="button" hidden>Pay with wallet</button>
@@ -365,7 +365,7 @@ function walletOrderAddress(address, name, email, phone, quotedJurisdiction) {
 }
 
 async function mountWalletExpress({
-  cartgenie, apiKey, baseUrl, stripeCountry, walletType, button, showQuote, showError, showOrder,
+  cartgenie, apiKey, baseUrl, stripeCountry, walletType, button, showQuote, showError, showOrder, checkPayment,
 }) {
   const wallets = {
     apple_pay: { label: 'Apple Pay', capability: 'applePay', other: 'googlePay' },
@@ -413,6 +413,7 @@ async function mountWalletExpress({
   let revision = 0;
   let attemptKey;
   let submitting = false;
+  let walletTotal = data.options.total;
 
   async function updateShipping(event, action, body) {
     const currentRevision = ++revision;
@@ -443,12 +444,42 @@ async function mountWalletExpress({
     shipping_option_id: event.shippingOption.id,
   }));
 
+  async function refreshAfterRejection() {
+    attemptKey = undefined;
+    revision++;
+    quote = undefined;
+    try {
+      const { data: refreshed } = await cartgenie.checkout.get();
+      if (refreshed.guid !== cart.guid || !refreshed.checkout?.has_shipping
+          || !refreshed.express_payment_methods?.includes(walletType)) {
+        throw new Error('Refresh checkout to see the available payment options.');
+      }
+      walletTotal = { ...walletTotal, amount: refreshed.checkout.total };
+      showQuote(refreshed.checkout);
+      submitting = false;
+      button.disabled = false;
+    } catch (error) {
+      showError(error.message);
+    }
+  }
+
+  async function checkOriginalAttempt() {
+    showError('Payment status is unknown. Check the original attempt before retrying.');
+    try {
+      const outcome = await checkPayment?.({ cartGuid: cart.guid, idempotencyKey: attemptKey });
+      if (outcome === 'failed') await refreshAfterRejection();
+    } catch (error) {
+      showError(error.message);
+    }
+  }
+
   request.on('paymentmethod', async event => {
     if (!attemptKey || submitting) {
       event.complete('fail');
       return;
     }
     submitting = true;
+    let submitted = false;
     let result;
     try {
       const checkout = quote?.data?.checkout;
@@ -460,7 +491,7 @@ async function mountWalletExpress({
       const billing = event.paymentMethod.billing_details;
       const name = event.payerName || billing.name || event.shippingAddress?.recipient;
       const email = event.payerEmail || billing.email;
-      result = await cartgenie.checkout.placeOrder({
+      const input = {
         payment_method: 'stripe',
         stripe_payment_method: event.paymentMethod.id,
         customer_name: name,
@@ -474,10 +505,17 @@ async function mountWalletExpress({
         billing_address: walletOrderAddress(billing.address, billing.name || name,
           billing.email || email, billing.phone || event.payerPhone),
         displayed_total: quote.stripe_data.total.amount,
-      }, { idempotencyKey: attemptKey });
+      };
+      submitted = true;
+      result = await cartgenie.checkout.placeOrder(input, { idempotencyKey: attemptKey });
     } catch (error) {
       event.complete('fail');
-      showError(error.message);
+      if (!submitted || (error?.status === 422 && error.errors?.coupon?.length)) {
+        showError(error.errors?.coupon?.[0] ?? error.message);
+        await refreshAfterRejection();
+      } else {
+        await checkOriginalAttempt();
+      }
       return;
     }
 
@@ -489,24 +527,33 @@ async function mountWalletExpress({
       showOrder(result);
     } else {
       event.complete('fail');
-      showError(result.payment?.message ?? 'Payment did not complete.');
+      if (['none', 'cancelled', 'error'].includes(result.payment?.state)) {
+        showError(result.payment.message ?? 'Payment did not complete.');
+        await refreshAfterRejection();
+      } else {
+        await checkOriginalAttempt();
+      }
     }
   });
 
   request.on('cancel', () => {
     if (submitting) return;
+    attemptKey = undefined;
     revision++;
     quote = undefined;
     button.disabled = false;
   });
   button.onclick = () => {
+    if (button.disabled) return;
     revision++;
     quote = undefined;
-    attemptKey = crypto.randomUUID();
     button.disabled = true;
     try {
+      request.update({ total: walletTotal, shippingOptions: [] });
+      attemptKey = crypto.randomUUID();
       request.show();
     } catch (error) {
+      attemptKey = undefined;
       button.disabled = false;
       showError(error.message);
     }
@@ -535,9 +582,11 @@ await mountWalletExpress({
 });
 ```
 
-Use `showQuote` to update every order summary from the callback's checkout data. The submitted `displayed_total` comes from the wallet's latest quote in minor units. If the payment requires 3-D Secure, finish the wallet sheet and follow `payment.redirect_url`. Handle the return using the [Place Order redirect flow](#place-order). If submission times out, check the payment result before opening another payment sheet.
+Use `showQuote` to update every order summary from the callback's checkout data. The submitted `displayed_total` comes from the wallet's latest quote in minor units. If the payment requires 3-D Secure, finish the wallet sheet and follow `payment.redirect_url`. Handle the return using the [Place Order redirect flow](#place-order).
 
-Keep the cart items and coupon fixed while the wallet sheet is open. If a change to quantity, availability, or discount makes the quote stale before submission, discard the quote and ask the shopper to reopen the wallet on the refreshed cart. Place Order revalidates stock and discounts. If it returns a stock, coupon, or total error, complete the wallet event with `fail`, refresh the order summary from CartGenie, and show the updated quote for confirmation. If checkout submission already started, check its result before retrying.
+Keep the cart items and coupon fixed while the wallet sheet is open. If a change makes the quote stale, have the shopper review a fresh quote. A coupon validation rejection is HTTP `422` with `errors.coupon`. After that rejection or a definitive payment failure, the example reloads checkout, shows the refreshed total, and enables the wallet button. It applies the updated total before the next `show()` call, when the wallet sheet is closed. [Stripe Payment Request updates](https://docs.stripe.com/js/payment_request/update)
+
+A timeout or lost response can leave the original payment in progress. The example keeps the button disabled and passes the original `cartGuid` and `idempotencyKey` to `checkPayment`. Supply this callback from your storefront's order or payment reconciliation. Return `'failed'` only when the original attempt has definitively failed. If it succeeded, show its existing confirmation. Keep the original key and payload for any retry of that same Place Order request. [Checkout retries and idempotency](#retries-and-idempotency)
 
 ### How the Webflow Express Payments component handles shipping
 

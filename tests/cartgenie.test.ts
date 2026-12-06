@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CartGenie,
@@ -1348,5 +1349,161 @@ describe('checkout.validateOrder', () => {
     ).toEqual([]);
 
     expect(sdk.checkout.validateOrder({ customer_email: 'x@y.z', payment_method: 'stripe' }, null)).toEqual([]);
+  });
+});
+
+describe('documented wallet Express checkout', () => {
+  const guide = readFileSync(new URL('../docs/storefront-api.md', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const section = guide.split('### Apple Pay and Google Pay Express in a headless storefront\n')[1];
+  const code = section?.match(/\x60\x60\x60js\n([\s\S]*?)\n\x60\x60\x60/)?.[1];
+  if (!code) throw new Error('The wallet Express example is missing from the guide.');
+
+  const loadExample = new Function('Stripe', 'fetch', 'crypto', 'window', code + '\nreturn mountWalletExpress;');
+  const checkout = (total: number) => ({
+    total, has_shipping: true, shipping_method: { id: 10 }, shipping_jurisdiction: 'us-ca',
+  });
+
+  async function mount(submit: (options: RequestInit) => Promise<Response>, checkPayment = vi.fn()) {
+    const handlers: Record<string, (event: unknown) => unknown> = {};
+    const button = { disabled: false, hidden: true, onclick: null as (() => void) | null };
+    const show = vi.fn();
+    const update = vi.fn();
+    const showQuote = vi.fn();
+    const showError = vi.fn();
+    const showOrder = vi.fn();
+    const submissions: RecordedCall[] = [];
+    let loads = 0;
+    const fetchMock = vi.fn(async (url: string, options: RequestInit) => {
+      if (url.endsWith('/payment-methods')) {
+        return jsonResponse({ data: [{
+          type: 'stripe', data: { publishable_key: 'pk_fixture', account_id: 'acct_fixture' },
+        }] });
+      }
+      if (url.endsWith('/stripe-express-callbacks/payment-request')) {
+        return jsonResponse({ data: { options: { total: { label: 'Total', amount: 4500 } } } });
+      }
+      if (url.endsWith('/stripe-express-callbacks/shipping-address-change')) {
+        const total = loads > 1 ? 5200 : 4500;
+        return jsonResponse({
+          data: { checkout: checkout(total) },
+          stripe_data: { status: 'success', total: { label: 'Total', amount: total } },
+        });
+      }
+      expect(url).toBe(BASE + '/cart/CART1/checkout');
+      if (options.method === 'GET') {
+        loads++;
+        return jsonResponse({
+          data: {
+            guid: 'CART1', items: [], checkout: checkout(loads > 1 ? 5200 : 4500),
+            express_payment_methods: ['google_pay'],
+          },
+          billing_countries: [], shipping_countries: [],
+        });
+      }
+      expect(options.method).toBe('POST');
+      submissions.push(options as unknown as RecordedCall);
+      return submit(options);
+    });
+    const storage = memoryStorage();
+    storage.set('CART1');
+    const cartgenie = new CartGenie({
+      baseUrl: BASE, apiKey: 'pk_fixture', storage, fetch: fetchMock as unknown as typeof fetch,
+    });
+    const attachStripe = () => ({
+      paymentRequest: () => ({
+        canMakePayment: async () => ({ googlePay: true }),
+        show, update,
+        on(event: string, listener: (data: unknown) => unknown) { handlers[event] = listener; },
+      }),
+    });
+    const randomUUID = vi.fn().mockReturnValueOnce('first-attempt').mockReturnValueOnce('second-attempt');
+    const mountWalletExpress = loadExample(attachStripe, fetchMock, { randomUUID }, { location: { assign: vi.fn() } });
+
+    await mountWalletExpress({
+      cartgenie, apiKey: 'pk_fixture', baseUrl: BASE, stripeCountry: 'US',
+      walletType: 'google_pay', button, showQuote, showError, showOrder, checkPayment,
+    });
+
+    const address = {
+      country: 'US', region: 'CA', city: 'Test City', postalCode: '94043',
+      addressLine: ['123 Test Street'], recipient: 'Test Buyer',
+    };
+    const requestQuote = () => handlers['shippingaddresschange']!({ shippingAddress: address, updateWith: vi.fn() });
+    const confirm = (complete = vi.fn()) => handlers['paymentmethod']!({
+      complete, payerName: 'Test Buyer', payerEmail: 'buyer@example.com', shippingAddress: address,
+      shippingOption: { id: '10' },
+      paymentMethod: { id: 'pm_wallet_fixture', billing_details: {
+        address: { country: 'US', state: 'CA', line1: '123 Test Street', postal_code: '94043' },
+      } },
+    });
+    return { button, show, update, showQuote, showError, showOrder, submissions, requestQuote, confirm, handlers, loads: () => loads, randomUUID };
+  }
+
+  it('refreshes the total after a rejected coupon and lets the shopper open the wallet again', async () => {
+    const placeOrder = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({
+        message: 'Coupon expired.', errors: { coupon: ['Coupon expired.'] },
+      }, 422))
+      .mockResolvedValueOnce(jsonResponse({ payment: { state: 'success' }, order_name: '123' }));
+    const wallet = await mount(placeOrder);
+    wallet.button.onclick!();
+    await wallet.requestQuote();
+    const complete = vi.fn();
+    await wallet.confirm(complete);
+
+    expect(complete).toHaveBeenCalledWith('fail');
+    expect(wallet.showError).toHaveBeenCalledWith('Coupon expired.');
+    expect(wallet.showQuote).toHaveBeenLastCalledWith(checkout(5200));
+    expect(wallet.button.disabled).toBe(false);
+    expect(wallet.submissions).toHaveLength(1);
+
+    await wallet.confirm(); // A repeat from the rejected sheet cannot submit again.
+    expect(wallet.submissions).toHaveLength(1);
+    wallet.button.onclick!();
+    expect(wallet.show).toHaveBeenCalledTimes(2);
+    expect(wallet.update).toHaveBeenLastCalledWith({
+      total: { label: 'Total', amount: 5200 }, shippingOptions: [],
+    });
+    expect(wallet.update.mock.invocationCallOrder[wallet.update.mock.calls.length - 1])
+      .toBeLessThan(wallet.show.mock.invocationCallOrder[1]!);
+    await wallet.requestQuote();
+    await wallet.confirm();
+
+    expect(wallet.submissions.map(call => call.headers['Idempotency-Key']))
+      .toEqual(['first-attempt', 'second-attempt']);
+    expect(JSON.parse(wallet.submissions[1]!.body).displayed_total).toBe(5200);
+    expect(wallet.showOrder).toHaveBeenCalledWith(expect.objectContaining({ order_name: '123' }));
+  });
+
+  it.each(['pending', 'failed'] as const)('checks the timed-out attempt before handling a %s result', async outcome => {
+    const placeOrder = vi.fn().mockRejectedValue(new Error('Timed out'));
+    let finishCheck!: (result: string) => void;
+    const paymentStatus = new Promise<string>(resolve => { finishCheck = resolve; });
+    const checkPayment = vi.fn(() => paymentStatus);
+    const wallet = await mount(placeOrder, checkPayment);
+    wallet.button.onclick!();
+    await wallet.requestQuote();
+    const complete = vi.fn();
+    const handling = wallet.confirm(complete);
+
+    await vi.waitFor(() => expect(checkPayment).toHaveBeenCalledWith({
+      cartGuid: 'CART1', idempotencyKey: 'first-attempt',
+    }));
+    expect(complete).toHaveBeenCalledWith('fail');
+    expect(checkPayment).toHaveBeenCalledOnce();
+    expect(wallet.loads()).toBe(1);
+    expect(wallet.button.disabled).toBe(true);
+
+    wallet.handlers['cancel']!({});
+    wallet.button.onclick!();
+    await wallet.confirm();
+    expect(wallet.show).toHaveBeenCalledOnce();
+    expect(wallet.randomUUID).toHaveBeenCalledOnce();
+
+    finishCheck(outcome);
+    await handling;
+    expect(wallet.button.disabled).toBe(outcome === 'pending');
+    expect(wallet.loads()).toBe(outcome === 'failed' ? 2 : 1);
+    expect(wallet.submissions).toHaveLength(1);
   });
 });
