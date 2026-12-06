@@ -247,7 +247,7 @@ For a shippable cart, the standard Stripe wallet options set `requestShipping: f
 
 ### Express checkout
 
-In a headless storefront, wallet buttons use the checkout details you have already collected. Complete the address and shipping steps before opening Apple Pay or Google Pay with `payWithWallet()`. The helper fills missing top-level customer name and email from the wallet. Address collection, shipping selection and live totals inside the wallet sheet are part of the built-in Webflow Express Payments component. For standard headless PayPal, submit Place Order and follow the approval redirect. For PayPal Express, use a separate PayPal button with CartGenie's Express callbacks. [PayPal Express in a headless storefront](docs/storefront-api.md#paypal-express-in-a-headless-storefront)
+Complete the address and shipping steps before opening Apple Pay or Google Pay with `payWithWallet()`. The helper fills missing top-level customer name and email from the wallet. To start checkout in Apple Pay or Google Pay, use the [Headless wallet Express example](docs/storefront-api.md#apple-pay-and-google-pay-express-in-a-headless-storefront) to collect the address, select shipping and update totals inside the wallet. For standard headless PayPal, submit Place Order and follow the approval redirect. For PayPal Express, use a separate PayPal button with CartGenie's Express callbacks. [PayPal Express in a headless storefront](docs/storefront-api.md#paypal-express-in-a-headless-storefront)
 
 ### Redirect methods (`stripe-redirect`: Klarna, iDEAL, Bancontact, Afterpay, Twint)
 
