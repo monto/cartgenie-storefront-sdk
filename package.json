@@ -24,7 +24,8 @@
   },
   "files": [
     "dist",
-    "docs"
+    "docs",
+    "skills"
   ],
   "publishConfig": {
     "access": "public"
