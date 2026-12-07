@@ -11,7 +11,9 @@ Confirm the intended store, test payment mode and authorization before submittin
 
 ## Connection and cart
 
-- [ ] **Connection.** Observe a real storefront request that returns data for the intended CartGenie store. Check that the storefront uses that data. For server-side calls, use the response or an accessible server trace.
+- [ ] **Connection.** If the project supports a production build, build and run it in a test environment using the project's documented commands and test configuration. Run the storefront checks against that build when available. Report build or startup failures separately. If you cannot run the build in a test environment, mark production-build verification **Not verified** and continue with the storefront checks available in the test environment.
+
+  Observe a real storefront request that returns data for the intended CartGenie store. Check that the storefront uses that data. For server-side calls, use the response or an accessible server trace.
 - [ ] **Add to cart.** Where the flow has a cart, add an item through the shopper controls. Match the product or variant and quantity in the request, response and visible cart.
 - [ ] **Edit the cart.** If quantity editing or removal is offered, exercise each supported action and record its result separately. Check that the CartGenie response and the visible cart agree.
 
@@ -25,7 +27,9 @@ Confirm the intended store, test payment mode and authorization before submittin
 - [ ] **Verify order creation.** Use an accessible CartGenie record to confirm one order with the expected items, amount and status. When CartGenie supplies the order identifier, match it to the storefront confirmation. Record order creation separately from payment capture.
 - [ ] **Decline or cancellation.** When the test method can safely produce a decline or cancellation, check that the storefront communicates the outcome and does not present the order as paid. Verify the next action against the actual cart and payment state.
 
-Respect the authorized order count. Verify order state before retrying an ambiguous submission. Reuse the idempotency key for a retry of the same attempt where supported.
+  If checkout offers a retry after a decline, check that the cart, selected delivery option when applicable, and current total carry through. Retry through the storefront with an authorized test payment that can succeed. Confirm that a single order results with the expected payment status.
+
+Use the successful retry for the test submission and order-creation checks when possible. Respect the authorized order count. Verify order state before retrying an ambiguous submission. Reuse the idempotency key for a retry of the same attempt where supported.
 
 ## Configured events
 
