@@ -1,4 +1,5 @@
 import { Http } from './http';
+import { objectOf } from './contract';
 import { CartResource } from './resources/cart';
 import { Categories } from './resources/categories';
 import { Checkout } from './resources/checkout';
@@ -19,12 +20,20 @@ export interface CartGenieConfig {
   fetch?: typeof fetch;
 }
 
+export interface StorefrontSettings {
+  id: number;
+  name: string;
+  currency: string;
+  klaviyo_company_id?: string;
+}
+
 export class CartGenie {
   readonly products: Products;
   readonly categories: Categories;
   readonly cart: CartResource;
   readonly checkout: Checkout;
   readonly orders: Orders;
+  private readonly http: Http;
 
   constructor(config: CartGenieConfig) {
     const baseUrl = config.baseUrl ?? DEFAULT_BASE_URL;
@@ -33,6 +42,7 @@ export class CartGenie {
       apiKey: config.apiKey,
       fetch: config.fetch,
     });
+    this.http = http;
     // Namespace covers host AND key: the same key against staging and
     // production on one origin must not share a cart.
     const storage = config.storage ?? defaultStorage(fingerprint(`${baseUrl}|${config.apiKey}`));
@@ -42,6 +52,13 @@ export class CartGenie {
     this.cart = new CartResource(http, storage);
     this.checkout = new Checkout(http, this.cart);
     this.orders = new Orders(http);
+  }
+
+  async settings(): Promise<StorefrontSettings> {
+    const endpoint = '/settings';
+    const { status, body } = await this.http.requestRaw('GET', endpoint);
+
+    return objectOf<StorefrontSettings>(body, endpoint, status);
   }
 }
 
@@ -57,6 +74,7 @@ function fingerprint(value: string): string {
 }
 
 export { CartGenieError, CartGenieNetworkError, CartGenieProtocolError } from './errors';
+export type { CheckoutEmailOptions } from './resources/checkout';
 export { parseCheckoutReturn } from './checkout-return';
 export type { CheckoutReturn } from './checkout-return';
 export { toPaymentOptions } from './payment-options';

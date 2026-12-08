@@ -24,6 +24,11 @@ export interface PlaceOrderOptions {
   idempotencyKey?: string;
 }
 
+export interface CheckoutEmailOptions {
+  /** The shopper's explicit choice to receive marketing emails. */
+  acceptsEmailMarketing?: boolean;
+}
+
 /**
  * Checkout steps, in order: setEmail → setAddress → (when the cart ships)
  * setJurisdictions → shippingMethods → setShippingMethod → paymentMethods → placeOrder.
@@ -49,11 +54,11 @@ export class Checkout {
     return checkoutBootstrapOf(body, endpoint, status);
   }
 
-  async setEmail(email: string, name?: string): Promise<Cart> {
+  async setEmail(email: string, name?: string, options: CheckoutEmailOptions = {}): Promise<Cart> {
     const endpoint = `/cart/${this.cart.encodedGuid()}/email`;
     const { status, body } = await this.http.requestRaw('PATCH', endpoint, {
       query: { checkout: 1 },
-      body: { email, name },
+      body: { email, name, accepts_email_marketing: options.acceptsEmailMarketing },
     });
 
     return cartOf(body, endpoint, status);

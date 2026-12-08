@@ -493,11 +493,11 @@ var Checkout = class {
     const { status, body } = await this.http.requestRaw("GET", endpoint, { signal: options.signal });
     return checkoutBootstrapOf(body, endpoint, status);
   }
-  async setEmail(email, name) {
+  async setEmail(email, name, options = {}) {
     const endpoint = `/cart/${this.cart.encodedGuid()}/email`;
     const { status, body } = await this.http.requestRaw("PATCH", endpoint, {
       query: { checkout: 1 },
-      body: { email, name }
+      body: { email, name, accepts_email_marketing: options.acceptsEmailMarketing }
     });
     return cartOf(body, endpoint, status);
   }
@@ -868,12 +868,18 @@ var CartGenie = class {
       apiKey: config.apiKey,
       fetch: config.fetch
     });
+    this.http = http;
     const storage = config.storage ?? defaultStorage(fingerprint(`${baseUrl}|${config.apiKey}`));
     this.products = new Products(http);
     this.categories = new Categories(http);
     this.cart = new CartResource(http, storage);
     this.checkout = new Checkout(http, this.cart);
     this.orders = new Orders(http);
+  }
+  async settings() {
+    const endpoint = "/settings";
+    const { status, body } = await this.http.requestRaw("GET", endpoint);
+    return objectOf(body, endpoint, status);
   }
 };
 function fingerprint(value) {
