@@ -401,6 +401,22 @@ describe('CartGenie SDK', () => {
     expect(call(fetchMock, 3)[0]).toBe(`${BASE}/cart/CART1/payment-methods`);
     expect(methods[0]?.payload).toEqual({ 'card.number': ['required'] });
   });
+
+  it('reads the public Klaviyo identifier and saves an explicit unchecked choice', async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ data: { id: 2, name: 'Shop', currency: 'usd', klaviyo_company_id: 'Test12' } }))
+      .mockResolvedValueOnce(jsonResponse({ data: { guid: 'CART1', items: [] } }, 201))
+      .mockResolvedValueOnce(jsonResponse({ data: { guid: 'CART1', items: [] } }));
+
+    expect((await sdk.settings()).klaviyo_company_id).toBe('Test12');
+    expect(call(fetchMock, 0)[0]).toBe(`${BASE}/settings`);
+    await sdk.cart.addItem({ product_variant_id: 11 });
+    await sdk.checkout.setEmail('jane@example.com', 'Jane', { acceptsEmailMarketing: false });
+
+    expect(JSON.parse(call(fetchMock, 2)[1].body)).toEqual({
+      email: 'jane@example.com', name: 'Jane', accepts_email_marketing: false,
+    });
+  });
 });
 
 describe('protocol guards', () => {

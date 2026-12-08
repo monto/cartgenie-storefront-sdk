@@ -65,6 +65,7 @@ interface SubscriptionTerms {
 }
 interface ProductVariant {
     id: number;
+    klaviyo_external_id?: string;
     slug: string;
     sku?: string | null;
     price?: number;
@@ -99,6 +100,7 @@ interface ProductCategory {
 }
 interface Product {
     id: number;
+    klaviyo_external_id?: string;
     name: string;
     slug: string;
     /** Headless catalog search only. Null until the store has configured a site URL. */
@@ -154,6 +156,8 @@ interface CartItemOption {
 }
 interface CartItem {
     id: number;
+    klaviyo_product_external_id?: string;
+    klaviyo_variant_external_id?: string;
     name: string;
     slug: string;
     quantity: number;
@@ -264,6 +268,7 @@ interface StripeGatewayData {
 }
 interface CheckoutBlock {
     email?: string | null;
+    accepts_email_marketing?: boolean;
     currency_code?: string;
     has_shipping?: boolean;
     requires_shipping?: boolean;
@@ -469,6 +474,10 @@ interface PlaceOrderOptions {
      */
     idempotencyKey?: string;
 }
+interface CheckoutEmailOptions {
+    /** The shopper's explicit choice to receive marketing emails. */
+    acceptsEmailMarketing?: boolean;
+}
 /**
  * Checkout steps, in order: setEmail → setAddress → (when the cart ships)
  * setJurisdictions → shippingMethods → setShippingMethod → paymentMethods → placeOrder.
@@ -485,7 +494,7 @@ declare class Checkout {
      * is the jurisdiction for setJurisdictions() and shippingMethods().
      */
     get(options?: CallOptions): Promise<CheckoutBootstrap>;
-    setEmail(email: string, name?: string): Promise<Cart>;
+    setEmail(email: string, name?: string, options?: CheckoutEmailOptions): Promise<Cart>;
     setAddress(address: CheckoutAddressInput): Promise<Cart>;
     setJurisdictions(billing: string, shipping?: string): Promise<Cart>;
     shippingMethods(jurisdiction: string, postalCode?: string, options?: CallOptions): Promise<ShippingMethod[]>;
@@ -699,13 +708,21 @@ interface CartGenieConfig {
     /** Custom fetch implementation (SSR, testing). */
     fetch?: typeof fetch;
 }
+interface StorefrontSettings {
+    id: number;
+    name: string;
+    currency: string;
+    klaviyo_company_id?: string;
+}
 declare class CartGenie {
     readonly products: Products;
     readonly categories: Categories;
     readonly cart: CartResource;
     readonly checkout: Checkout;
     readonly orders: Orders;
+    private readonly http;
     constructor(config: CartGenieConfig);
+    settings(): Promise<StorefrontSettings>;
 }
 
-export { type AddItemInput, type CallOptions, type Cart, type CartDiscount, CartGenie, type CartGenieConfig, CartGenieError, CartGenieNetworkError, CartGenieProtocolError, type CartItem, type CartItemOption, type CartStorage, type Category, type CheckoutAddressInput, type CheckoutBlock, type CheckoutBootstrap, type CheckoutReturn, type CountryOption, DEFAULT_BASE_URL, type ListCategoriesOptions, type ListProductsOptions, type Order, type OrderAddress, type Paginated, type PaymentFieldRules, type PaymentMethod, type PaymentOption, type PaymentOptionKind, type PlaceOrderInput, type PlaceOrderOptions, type PlaceOrderResult, type Product, type ProductCategory, type ProductOption, type ProductOptionValue, type ProductReadOptions, type ProductSort, type ProductVariant, type RegionOption, type ShippingCountryOption, type ShippingMethod, type StripeGatewayData, type StripePaymentRequestLike, type StripeWalletClient, type StripeWalletOptions, type SubscriptionTerms, type WalletCapability, type WalletPaymentMethodEvent, type WalletPaymentRequestOptions, defaultStorage, parseCheckoutReturn, payWithWallet, probeWalletSupport, toPaymentOptions };
+export { type AddItemInput, type CallOptions, type Cart, type CartDiscount, CartGenie, type CartGenieConfig, CartGenieError, CartGenieNetworkError, CartGenieProtocolError, type CartItem, type CartItemOption, type CartStorage, type Category, type CheckoutAddressInput, type CheckoutBlock, type CheckoutBootstrap, type CheckoutEmailOptions, type CheckoutReturn, type CountryOption, DEFAULT_BASE_URL, type ListCategoriesOptions, type ListProductsOptions, type Order, type OrderAddress, type Paginated, type PaymentFieldRules, type PaymentMethod, type PaymentOption, type PaymentOptionKind, type PlaceOrderInput, type PlaceOrderOptions, type PlaceOrderResult, type Product, type ProductCategory, type ProductOption, type ProductOptionValue, type ProductReadOptions, type ProductSort, type ProductVariant, type RegionOption, type ShippingCountryOption, type ShippingMethod, type StorefrontSettings, type StripeGatewayData, type StripePaymentRequestLike, type StripeWalletClient, type StripeWalletOptions, type SubscriptionTerms, type WalletCapability, type WalletPaymentMethodEvent, type WalletPaymentRequestOptions, defaultStorage, parseCheckoutReturn, payWithWallet, probeWalletSupport, toPaymentOptions };

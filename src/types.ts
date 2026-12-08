@@ -24,6 +24,7 @@ export interface SubscriptionTerms {
 
 export interface ProductVariant {
   id: number;
+  klaviyo_external_id?: string;
   slug: string;
   sku?: string | null;
   price?: number;
@@ -60,6 +61,7 @@ export interface ProductCategory {
 
 export interface Product {
   id: number;
+  klaviyo_external_id?: string;
   name: string;
   slug: string;
   /** Headless catalog search only. Null until the store has configured a site URL. */
@@ -106,6 +108,8 @@ export interface CartItemOption {
 
 export interface CartItem {
   id: number;
+  klaviyo_product_external_id?: string;
+  klaviyo_variant_external_id?: string;
   name: string;
   slug: string;
   quantity: number;
@@ -219,6 +223,7 @@ export interface StripeGatewayData {
 
 export interface CheckoutBlock {
   email?: string | null;
+  accepts_email_marketing?: boolean;
   currency_code?: string;
   has_shipping?: boolean;
   requires_shipping?: boolean;

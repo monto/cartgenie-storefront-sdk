@@ -208,7 +208,8 @@ Returns the cart (with the `checkout` block) in `data`, plus two top-level array
 Run in this order:
 
 1. `GET /cart/{cart}/checkout` — bootstrap: totals, `billing_countries` / `shipping_countries` for the address selects (section above).
-2. `PATCH /cart/{cart}/email` — `{ "email": "...", "name": "..." }`
+2. `PATCH /cart/{cart}/email` accepts `email`, optional `name` and optional boolean `accepts_email_marketing`.
+
 3. `PATCH /cart/{cart}/address` — exact keys:
    `{ "country": "us", "region": "us-ca", "city": "...", "address_line_one": "...", "address_line_two": "...", "postal_code": "...", "name": "...", "phone": "...", "email": "..." }`
    All keys optional per store requirements; `country` is the CartGenie country id — a lowercase ISO code string like `"us"`, not a number. There is no `confirmed` key on this endpoint. The response returns the refreshed cart including recalculated `payment_methods`.
@@ -219,6 +220,41 @@ Run in this order:
 5. `GET /cart/{cart}/payment-methods`
 6. `POST /cart/{cart}/checkout` — Place Order (next section)
 
+## Klaviyo on a headless storefront
+
+Call `sdk.settings()` to read `klaviyo_company_id` when the store is connected to Klaviyo. Load Klaviyo.js with that public site ID. Record a `Viewed Product` event from the product page and an `Added to Cart` event after a successful cart mutation. Use `klaviyo_external_id` from the product and its selected variant. Use `klaviyo_product_external_id` and `klaviyo_variant_external_id` on each returned cart line when building the event's cart items.
+
+Save the shopper's explicit checkout choice with `sdk.checkout.setEmail(email, name, { acceptsEmailMarketing: checked })`. Call the same method whenever the shopper changes the checkbox. The third argument can be omitted while a shopper's choice is unknown.
+The checkout response includes `data.checkout.accepts_email_marketing` when a choice was saved for the current address. Use it to restore the checkbox when the shopper reopens their cart.
+
+To offer email notifications for an out-of-stock variant, post to Klaviyo's Client Back in Stock endpoint with the public site ID and selected variant:
+
+```js
+const { klaviyo_company_id: companyId } = await sdk.settings();
+const variantId = selectedVariant.klaviyo_external_id;
+if (companyId && variantId) {
+  const response = await fetch(
+    `https://a.klaviyo.com/client/back-in-stock-subscriptions?company_id=${encodeURIComponent(companyId)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/vnd.api+json', revision: '2026-10-15' },
+      body: JSON.stringify({
+        data: {
+          type: 'back-in-stock-subscription',
+          attributes: {
+            channels: ['EMAIL'],
+            profile: { data: { type: 'profile', attributes: { email } } },
+          },
+          relationships: {
+            variant: { data: { type: 'catalog-variant', id: `$custom:::$default:::${variantId}` } },
+          },
+        },
+      }),
+    },
+  );
+  if (!response.ok) throw new Error('Could not request a stock notification');
+}
+```
 ## Payment methods
 
 ```
