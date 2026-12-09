@@ -23,6 +23,7 @@ export class CartResource {
   constructor(
     private readonly http: Http,
     private readonly storage: CartStorage,
+    private readonly onCartAvailable?: () => void,
   ) {}
 
   get guid(): string | null {
@@ -53,7 +54,7 @@ export class CartResource {
         signal: options.signal,
       });
 
-      return cartOf(body, endpoint, status);
+      return this.notifyCartAvailable(cartOf(body, endpoint, status));
     });
   }
 
@@ -66,7 +67,7 @@ export class CartResource {
           body: { quantity },
         });
 
-        return cartOf(body, endpoint, status);
+        return this.notifyCartAvailable(cartOf(body, endpoint, status));
       }),
     );
   }
@@ -77,7 +78,7 @@ export class CartResource {
         const endpoint = `/cart/${this.encodedGuid()}/item/${itemId}`;
         const { status, body } = await this.http.requestRaw('DELETE', endpoint, { query: { checkout: 1 } });
 
-        return cartOf(body, endpoint, status);
+        return this.notifyCartAvailable(cartOf(body, endpoint, status));
       }),
     );
   }
@@ -99,7 +100,7 @@ export class CartResource {
           body: { coupon },
         });
 
-        return cartOf(body, endpoint, status);
+        return this.notifyCartAvailable(cartOf(body, endpoint, status));
       } catch (error) {
         // The API answers an unknown code with the same 404 status as a missing
         // cart, so the cart is re-read before anything is forgotten.
@@ -120,7 +121,7 @@ export class CartResource {
         const endpoint = `/cart/${this.encodedGuid()}/coupon`;
         const { status, body } = await this.http.requestRaw('DELETE', endpoint, { query: { checkout: 1 } });
 
-        return cartOf(body, endpoint, status);
+        return this.notifyCartAvailable(cartOf(body, endpoint, status));
       }),
     );
   }
@@ -155,7 +156,7 @@ export class CartResource {
       const cart = cartOf(responseBody, endpoint, status);
       this.storage.set(cart.guid);
 
-      return cart;
+      return this.notifyCartAvailable(cart);
     } catch (error) {
       // Stored guid is gone (e.g. the cart was finalized by a checkout) — start fresh.
       if (error instanceof CartGenieError && error.status === 404) {
@@ -176,6 +177,11 @@ export class CartResource {
     const cart = cartOf(responseBody, '/cart/item', status);
     this.storage.set(cart.guid);
 
+    return this.notifyCartAvailable(cart);
+  }
+
+  private notifyCartAvailable(cart: Cart): Cart {
+    this.onCartAvailable?.();
     return cart;
   }
 

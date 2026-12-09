@@ -1,5 +1,5 @@
 import { CartGenieProtocolError } from './errors';
-import type { Cart, Category, CheckoutBootstrap, Paginated, PlaceOrderResult, Product } from './types';
+import type { Cart, Category, CheckoutBootstrap, Order, Paginated, PlaceOrderResult, Product } from './types';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -128,6 +128,24 @@ export function checkoutBootstrapOf(payload: unknown, endpoint: string, status: 
   }
 
   return payload as unknown as CheckoutBootstrap;
+}
+
+export function orderOf(payload: unknown, endpoint: string, status: number): Order {
+  const order = objectOf<Order>(payload, endpoint, status);
+  const sibling = isRecord(payload) && isRecord(payload.analytics) ? payload.analytics : undefined;
+  const existing = isRecord(order.analytics) ? order.analytics : {};
+  if (!sibling && !('purchase_tracking' in existing)) {
+    return order;
+  }
+
+  const analytics: Record<string, unknown> = { ...sibling, ...existing };
+  if (isRecord(sibling?.purchase_tracking)) {
+    analytics.purchase_tracking = sibling.purchase_tracking;
+  } else {
+    delete analytics.purchase_tracking;
+  }
+
+  return { ...order, analytics };
 }
 
 export function placeOrderResultOf(payload: unknown, endpoint: string, status: number): PlaceOrderResult {

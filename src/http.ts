@@ -11,6 +11,7 @@ export interface RequestOptions {
   body?: unknown;
   signal?: AbortSignal;
   headers?: Record<string, string>;
+  allowNoContent?: boolean;
 }
 
 /** Per-call options accepted by the public resource methods. */
@@ -74,6 +75,10 @@ export class Http {
       });
     } catch (cause) {
       throw new CartGenieNetworkError(`CartGenie request to ${url.pathname} failed without an HTTP response`, cause);
+    }
+
+    if (response.status === 204 && options.allowNoContent) {
+      return { status: response.status, body: undefined };
     }
 
     let text: string;

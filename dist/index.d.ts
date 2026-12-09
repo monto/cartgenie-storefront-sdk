@@ -8,6 +8,7 @@ interface RequestOptions {
     body?: unknown;
     signal?: AbortSignal;
     headers?: Record<string, string>;
+    allowNoContent?: boolean;
 }
 /** Per-call options accepted by the public resource methods. */
 interface CallOptions {
@@ -24,23 +25,8 @@ declare class Http {
     }>;
 }
 
-/** Where the cart guid is persisted between page loads. */
-interface CartStorage {
-    get(): string | null;
-    set(guid: string): void;
-    clear(): void;
-}
-/**
- * localStorage-backed guid persistence, namespaced per store so multiple
- * storefronts on one origin (or several SDK instances) don't overwrite each
- * other's cart.
- *
- * Every operation is guarded: localStorage can throw not just on the first
- * access but on any later call (Safari private mode, quota, sandboxed
- * iframes). The in-memory mirror always holds the current value, so after the
- * first failure the storage degrades to memory without losing the guid.
- */
-declare function defaultStorage(namespace?: string): CartStorage;
+declare const PURCHASE_PROVIDERS: readonly ["meta", "ga4"];
+type PurchaseProvider = (typeof PURCHASE_PROVIDERS)[number];
 
 interface ProductOptionValue {
     value: string;
@@ -337,6 +323,8 @@ interface PlaceOrderInput {
     };
     stripe_payment_method?: string;
     offline_payment_method?: string;
+    /** Providers the shopper explicitly declined for this purchase. */
+    purchase_tracking_denials?: Array<'meta' | 'ga4'>;
     /**
      * Where the platform sends the shopper after a redirect payment method
      * (Klarna, iDEAL, …) completes on the provider's site. Match the scheme,
@@ -347,7 +335,44 @@ interface PlaceOrderInput {
     return_url?: string;
     [key: string]: unknown;
 }
-interface PlaceOrderResult {
+interface PurchaseTrackingStatus {
+    paid: boolean;
+    event_id: string;
+    /** Legacy server pairing field. Use meta_event_id for Meta Purchase. */
+    meta?: boolean;
+    meta_event_id?: string;
+    meta_pixel_id?: string;
+    ga4?: false | string;
+    ga4_measurement_id?: string;
+    ga4_purchase?: Ga4Purchase;
+    revocable?: {
+        meta?: true;
+        ga4?: true;
+    };
+}
+interface Ga4Purchase {
+    transaction_id: string;
+    currency: string;
+    value: number;
+    shipping: number;
+    tax: number;
+    coupon?: string;
+    items: Array<{
+        item_id: string;
+        item_group_id?: string;
+        item_name: string;
+        price: number;
+        quantity: number;
+        discount?: number;
+    }>;
+}
+interface PurchaseTrackingResult {
+    analytics?: {
+        purchase_tracking?: PurchaseTrackingStatus;
+        [key: string]: unknown;
+    };
+}
+interface PlaceOrderResult extends PurchaseTrackingResult {
     /** The updated cart resource. */
     data?: Cart;
     payment?: {
@@ -400,11 +425,79 @@ interface ShippingMethod {
     selected?: boolean;
     [key: string]: unknown;
 }
-interface Order {
+interface Order extends PurchaseTrackingResult {
     id?: number;
     name?: string;
     [key: string]: unknown;
 }
+
+interface PurchaseTrackingConsent {
+    meta?: boolean;
+    ga4?: boolean;
+}
+interface BrowserPurchaseEventIds {
+    metaEventId?: string;
+    metaPixelId?: string;
+    ga4TransactionId?: string;
+    ga4MeasurementId?: string;
+    ga4Purchase?: Ga4Purchase;
+}
+interface PurchaseTracking {
+    /** Update the browser consent choices supplied by the storefront. */
+    setConsent(consent: PurchaseTrackingConsent): Promise<void>;
+    /** Save the current attribution to the cart before leaving the storefront. */
+    sync(): Promise<void>;
+    /** Identifiers to reuse if the storefront sends its own browser Purchase events. */
+    browserEventIds(result: PurchaseTrackingResult): Promise<BrowserPurchaseEventIds>;
+}
+declare class PurchaseTrackingClient implements PurchaseTracking {
+    private readonly http;
+    private readonly cartGuid;
+    private consent;
+    private consentRevision;
+    private click;
+    private settings?;
+    private synced?;
+    private pending?;
+    private readonly storageKey;
+    private readonly offlinePurchases;
+    private readonly revocations;
+    constructor(http: Http, cartGuid: () => string | null, namespace: string);
+    /** Update the browser consent choices supplied by the storefront. */
+    setConsent(consent: PurchaseTrackingConsent): Promise<void>;
+    /** Save the current attribution to the cart before leaving the storefront. */
+    sync(): Promise<void>;
+    checkoutDenials(): PurchaseProvider[];
+    private syncCart;
+    /** Identifiers to reuse if the storefront sends its own browser Purchase events. */
+    browserEventIds(result: PurchaseTrackingResult): Promise<BrowserPurchaseEventIds>;
+    /** Keep the consent-revocable parts of a finalized offline purchase. */
+    rememberOfflinePurchase(guid: string, result: PurchaseTrackingResult): void;
+    private revokeOfflinePurchases;
+    private captureClick;
+    private loadSettings;
+    private save;
+    private writeContext;
+    private metaAttribution;
+}
+
+/** Where the cart guid is persisted between page loads. */
+interface CartStorage {
+    get(): string | null;
+    set(guid: string): void;
+    clear(): void;
+}
+/**
+ * localStorage-backed guid persistence, namespaced per store so multiple
+ * storefronts on one origin (or several SDK instances) don't overwrite each
+ * other's cart.
+ *
+ * Every operation is guarded: localStorage can throw not just on the first
+ * access but on any later call (Safari private mode, quota, sandboxed
+ * iframes). The in-memory mirror always holds the current value, so after the
+ * first failure the storage degrades to memory without losing the guid.
+ */
+declare function defaultStorage(namespace?: string): CartStorage;
 
 /**
  * Cart lifecycle. The cart guid is persisted through the configured storage;
@@ -422,8 +515,9 @@ interface Order {
 declare class CartResource {
     private readonly http;
     private readonly storage;
+    private readonly onCartAvailable?;
     private chain;
-    constructor(http: Http, storage: CartStorage);
+    constructor(http: Http, storage: CartStorage, onCartAvailable?: (() => void) | undefined);
     get guid(): string | null;
     /** Forget the persisted cart. Called automatically after a successful checkout. */
     reset(): void;
@@ -446,6 +540,7 @@ declare class CartResource {
     encodedGuid(): string;
     private postItems;
     private createCart;
+    private notifyCartAvailable;
     private forgetStoredCartOn404;
     private enqueue;
 }
@@ -476,8 +571,9 @@ interface PlaceOrderOptions {
 declare class Checkout {
     private readonly http;
     private readonly cart;
+    private readonly purchaseTracking?;
     private placing;
-    constructor(http: Http, cart: CartResource);
+    constructor(http: Http, cart: CartResource, purchaseTracking?: PurchaseTrackingClient | undefined);
     /**
      * Checkout bootstrap: the cart plus the store-configured billing_countries /
      * shipping_countries. Country and region selects MUST be rendered from these
@@ -527,7 +623,8 @@ declare class Checkout {
 
 declare class Orders {
     private readonly http;
-    constructor(http: Http);
+    private readonly purchaseTracking?;
+    constructor(http: Http, purchaseTracking?: PurchaseTrackingClient | undefined);
     /** Fetch an order by its id (e.g. from a confirmation deep-link or webhook payload). */
     get(orderId: number | string, options?: CallOptions): Promise<Order>;
 }
@@ -698,6 +795,8 @@ interface CartGenieConfig {
     storage?: CartStorage;
     /** Custom fetch implementation (SSR, testing). */
     fetch?: typeof fetch;
+    /** Enable browser attribution for the store's purchase integrations. */
+    purchaseTracking?: boolean;
 }
 declare class CartGenie {
     readonly products: Products;
@@ -705,7 +804,8 @@ declare class CartGenie {
     readonly cart: CartResource;
     readonly checkout: Checkout;
     readonly orders: Orders;
+    readonly purchaseTracking?: PurchaseTracking;
     constructor(config: CartGenieConfig);
 }
 
-export { type AddItemInput, type CallOptions, type Cart, type CartDiscount, CartGenie, type CartGenieConfig, CartGenieError, CartGenieNetworkError, CartGenieProtocolError, type CartItem, type CartItemOption, type CartStorage, type Category, type CheckoutAddressInput, type CheckoutBlock, type CheckoutBootstrap, type CheckoutReturn, type CountryOption, DEFAULT_BASE_URL, type ListCategoriesOptions, type ListProductsOptions, type Order, type OrderAddress, type Paginated, type PaymentFieldRules, type PaymentMethod, type PaymentOption, type PaymentOptionKind, type PlaceOrderInput, type PlaceOrderOptions, type PlaceOrderResult, type Product, type ProductCategory, type ProductOption, type ProductOptionValue, type ProductReadOptions, type ProductSort, type ProductVariant, type RegionOption, type ShippingCountryOption, type ShippingMethod, type StripeGatewayData, type StripePaymentRequestLike, type StripeWalletClient, type StripeWalletOptions, type SubscriptionTerms, type WalletCapability, type WalletPaymentMethodEvent, type WalletPaymentRequestOptions, defaultStorage, parseCheckoutReturn, payWithWallet, probeWalletSupport, toPaymentOptions };
+export { type AddItemInput, type BrowserPurchaseEventIds, type CallOptions, type Cart, type CartDiscount, CartGenie, type CartGenieConfig, CartGenieError, CartGenieNetworkError, CartGenieProtocolError, type CartItem, type CartItemOption, type CartStorage, type Category, type CheckoutAddressInput, type CheckoutBlock, type CheckoutBootstrap, type CheckoutReturn, type CountryOption, DEFAULT_BASE_URL, type Ga4Purchase, type ListCategoriesOptions, type ListProductsOptions, type Order, type OrderAddress, type Paginated, type PaymentFieldRules, type PaymentMethod, type PaymentOption, type PaymentOptionKind, type PlaceOrderInput, type PlaceOrderOptions, type PlaceOrderResult, type Product, type ProductCategory, type ProductOption, type ProductOptionValue, type ProductReadOptions, type ProductSort, type ProductVariant, type PurchaseTracking, type PurchaseTrackingConsent, type PurchaseTrackingResult, type PurchaseTrackingStatus, type RegionOption, type ShippingCountryOption, type ShippingMethod, type StripeGatewayData, type StripePaymentRequestLike, type StripeWalletClient, type StripeWalletOptions, type SubscriptionTerms, type WalletCapability, type WalletPaymentMethodEvent, type WalletPaymentRequestOptions, defaultStorage, parseCheckoutReturn, payWithWallet, probeWalletSupport, toPaymentOptions };

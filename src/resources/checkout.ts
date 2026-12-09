@@ -1,6 +1,7 @@
 import { arrayOf, cartOf, checkoutBootstrapOf, placeOrderResultOf } from '../contract';
 import { CartGenieError } from '../errors';
 import { toPaymentOptions } from '../payment-options';
+import type { PurchaseTrackingClient } from '../purchase-tracking';
 import type { CallOptions, Http } from '../http';
 import type { CartResource } from './cart';
 import type {
@@ -34,6 +35,7 @@ export class Checkout {
   constructor(
     private readonly http: Http,
     private readonly cart: CartResource,
+    private readonly purchaseTracking?: PurchaseTrackingClient,
   ) {}
 
   /**
@@ -191,15 +193,34 @@ export class Checkout {
     this.placing = true;
 
     try {
-      const endpoint = `/cart/${this.cart.encodedGuid()}/checkout`;
+      const guid = this.cart.requireGuid();
+      const endpoint = `/cart/${encodeURIComponent(guid)}/checkout`;
+      if (this.purchaseTracking) {
+        await this.purchaseTracking.sync();
+        if (this.cart.guid !== guid) {
+          throw new CartGenieError('The cart changed during checkout preparation. Review the current cart before placing the order.', 0);
+        }
+      }
+
+      const { purchase_tracking_denials: callerDenials, ...checkoutBody } = input;
+      const denials = [...new Set([
+        ...(this.purchaseTracking?.checkoutDenials() ?? []),
+        ...(Array.isArray(callerDenials) ? callerDenials.filter((provider) => provider === 'meta' || provider === 'ga4') : []),
+      ])];
       const { status, body } = await this.http.requestRaw('POST', endpoint, {
-        body: input,
+        body: denials.length ? { ...checkoutBody, purchase_tracking_denials: denials } : checkoutBody,
         headers: options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : undefined,
       });
       const result = placeOrderResultOf(body, endpoint, status);
 
       if (result.payment?.state === 'success') {
-        this.cart.reset();
+        if (this.cart.guid === guid) {
+          this.cart.reset();
+        }
+
+        if (input.payment_method === 'offline') {
+          this.purchaseTracking?.rememberOfflinePurchase(guid, result);
+        }
       }
 
       return result;

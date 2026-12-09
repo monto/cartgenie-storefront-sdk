@@ -1,4 +1,5 @@
 import { Http } from './http';
+import { PurchaseTrackingClient, type PurchaseTracking } from './purchase-tracking';
 import { CartResource } from './resources/cart';
 import { Categories } from './resources/categories';
 import { Checkout } from './resources/checkout';
@@ -17,6 +18,8 @@ export interface CartGenieConfig {
   storage?: CartStorage;
   /** Custom fetch implementation (SSR, testing). */
   fetch?: typeof fetch;
+  /** Enable browser attribution for the store's purchase integrations. */
+  purchaseTracking?: boolean;
 }
 
 export class CartGenie {
@@ -25,6 +28,7 @@ export class CartGenie {
   readonly cart: CartResource;
   readonly checkout: Checkout;
   readonly orders: Orders;
+  readonly purchaseTracking?: PurchaseTracking;
 
   constructor(config: CartGenieConfig) {
     const baseUrl = config.baseUrl ?? DEFAULT_BASE_URL;
@@ -35,13 +39,19 @@ export class CartGenie {
     });
     // Namespace covers host AND key: the same key against staging and
     // production on one origin must not share a cart.
-    const storage = config.storage ?? defaultStorage(fingerprint(`${baseUrl}|${config.apiKey}`));
+    const namespace = fingerprint(`${baseUrl}|${config.apiKey}`);
+    const storage = config.storage ?? defaultStorage(namespace);
+
+    const purchaseTracking = config.purchaseTracking ? new PurchaseTrackingClient(http, () => storage.get(), namespace) : undefined;
+    this.purchaseTracking = purchaseTracking;
 
     this.products = new Products(http);
     this.categories = new Categories(http);
-    this.cart = new CartResource(http, storage);
-    this.checkout = new Checkout(http, this.cart);
-    this.orders = new Orders(http);
+    this.cart = new CartResource(http, storage, purchaseTracking ? () => {
+      void purchaseTracking.sync();
+    } : undefined);
+    this.checkout = new Checkout(http, this.cart, purchaseTracking);
+    this.orders = new Orders(http, purchaseTracking);
   }
 }
 
@@ -69,6 +79,7 @@ export type {
   WalletPaymentRequestOptions,
 } from './wallets';
 export type { CallOptions } from './http';
+export type { BrowserPurchaseEventIds, PurchaseTracking, PurchaseTrackingConsent } from './purchase-tracking';
 export { defaultStorage } from './storage';
 export type { CartStorage } from './storage';
 export type { ListCategoriesOptions } from './resources/categories';
