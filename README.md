@@ -130,6 +130,10 @@ switch (result.payment?.state) {
 }
 ```
 
+## Purchase attribution
+
+Set `purchaseTracking: true` on the browser SDK and pass the shopper's choices to `cartgenie.purchaseTracking?.setConsent(...)` on each page and when they change. With the store's Meta or GA4 purchase integration configured, the SDK attaches the permitted attribution to the cart for server-side delivery after payment. [Configure purchase attribution](docs/storefront-api.md#purchase-attribution)
+
 ## Payment forms from `payload`
 
 `checkout.paymentMethods()` returns each gateway with a `payload`: a map of Place-Order body field (dotted path) to its validation rules. Render inputs from it instead of hardcoding per gateway:
@@ -339,6 +343,8 @@ controller.abort();
 ```ts
 const order = await cartgenie.orders.get(orderId); // id from a confirmation deep-link or webhook payload
 ```
+
+When the order includes purchase tracking data, pass it to `cartgenie.purchaseTracking?.browserEventIds(order)` to pair any browser purchase with CartGenie's server event. [Receipt pairing](docs/storefront-api.md#purchase-attribution)
 
 ## Stale carts
 

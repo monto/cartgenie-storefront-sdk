@@ -140,6 +140,9 @@ var Http = class {
     } catch (cause) {
       throw new CartGenieNetworkError(`CartGenie request to ${url.pathname} failed without an HTTP response`, cause);
     }
+    if (response.status === 204 && options.allowNoContent) {
+      return { status: response.status, body: void 0 };
+    }
     let text;
     try {
       text = await response.text();
@@ -276,6 +279,21 @@ function checkoutBootstrapOf(payload, endpoint, status) {
   }
   return payload;
 }
+function orderOf(payload, endpoint, status) {
+  const order = objectOf(payload, endpoint, status);
+  const sibling = isRecord(payload) && isRecord(payload.analytics) ? payload.analytics : void 0;
+  const existing = isRecord(order.analytics) ? order.analytics : {};
+  if (!sibling && !("purchase_tracking" in existing)) {
+    return order;
+  }
+  const analytics = { ...sibling, ...existing };
+  if (isRecord(sibling?.purchase_tracking)) {
+    analytics.purchase_tracking = sibling.purchase_tracking;
+  } else {
+    delete analytics.purchase_tracking;
+  }
+  return { ...order, analytics };
+}
 function placeOrderResultOf(payload, endpoint, status) {
   if (!isRecord(payload) || !isRecord(payload.payment) || typeof payload.payment.state !== "string") {
     throw new CartGenieProtocolError(
@@ -286,11 +304,464 @@ function placeOrderResultOf(payload, endpoint, status) {
   return payload;
 }
 
+// src/offline-purchase-references.ts
+var PURCHASE_PROVIDERS = ["meta", "ga4"];
+var WITHDRAWING = "withdrawing.";
+var WITHDRAWAL_RETRY_DELAY = 6e4;
+var OfflinePurchaseReferences = class {
+  constructor(namespace) {
+    this.known = /* @__PURE__ */ new Set();
+    this.unsaved = /* @__PURE__ */ new Set();
+    this.retryAt = /* @__PURE__ */ new Map();
+    this.prefix = `cartgenie.purchase.outstanding.${namespace}.`;
+  }
+  remember(guid, provider) {
+    if (!this.known.has(this.key(guid, provider, true))) {
+      this.write(this.key(guid, provider));
+    }
+  }
+  withdraw(guid, provider) {
+    if (this.write(this.key(guid, provider, true))) {
+      this.remove(this.key(guid, provider));
+    }
+  }
+  references() {
+    try {
+      const storage = window.localStorage;
+      const current = new Set(this.unsaved);
+      for (let index = 0; index < storage.length; index++) {
+        const key = storage.key(index);
+        if (key?.startsWith(this.prefix) && storage.getItem(key) === "1") {
+          current.add(key);
+        }
+      }
+      this.known = current;
+    } catch {
+    }
+    const references = /* @__PURE__ */ new Map();
+    for (const key of this.known) {
+      const stored = key.slice(this.prefix.length);
+      const withdrawing = stored.startsWith(WITHDRAWING);
+      const suffix = withdrawing ? stored.slice(WITHDRAWING.length) : stored;
+      const separator = suffix.indexOf(".");
+      const provider = suffix.slice(0, separator);
+      const guid = suffix.slice(separator + 1);
+      if (guid && (provider === "meta" || provider === "ga4") && (withdrawing || !references.has(suffix))) {
+        references.set(suffix, { guid, provider, withdrawing, retryAt: withdrawing ? this.nextRetry(guid, provider) : 0 });
+      }
+    }
+    return [...references.values()];
+  }
+  acknowledge(guid, provider) {
+    this.remove(this.key(guid, provider));
+    this.remove(this.key(guid, provider, true));
+    const key = this.retryKey(guid, provider);
+    this.retryAt.delete(key);
+    this.remove(key);
+  }
+  defer(guid, provider) {
+    const key = this.retryKey(guid, provider);
+    const withdrawing = this.key(guid, provider, true);
+    const retryAt = Date.now() + WITHDRAWAL_RETRY_DELAY;
+    this.retryAt.set(key, retryAt);
+    try {
+      const storage = window.localStorage;
+      if (storage.getItem(withdrawing) !== "1") {
+        return;
+      }
+      storage.setItem(key, String(retryAt));
+    } catch {
+    }
+  }
+  nextRetry(guid, provider) {
+    const key = this.retryKey(guid, provider);
+    const inMemory = this.retryAt.get(key) ?? 0;
+    try {
+      const stored = Number(window.localStorage.getItem(key));
+      return Number.isSafeInteger(stored) ? Math.max(stored, inMemory) : inMemory;
+    } catch {
+      return inMemory;
+    }
+  }
+  write(key) {
+    this.known.add(key);
+    try {
+      window.localStorage.setItem(key, "1");
+      this.unsaved.delete(key);
+      return true;
+    } catch {
+      this.unsaved.add(key);
+      return false;
+    }
+  }
+  remove(key) {
+    this.known.delete(key);
+    this.unsaved.delete(key);
+    try {
+      window.localStorage.removeItem(key);
+    } catch {
+    }
+  }
+  key(guid, provider, withdrawing = false) {
+    return `${this.prefix}${withdrawing ? WITHDRAWING : ""}${provider}.${guid}`;
+  }
+  retryKey(guid, provider) {
+    return `${this.prefix}retry.${provider}.${guid}`;
+  }
+};
+
+// src/purchase-tracking.ts
+var META_CLICK_LIFETIME = 90 * 24 * 60 * 60 * 1e3;
+var META_CLICK_ID = /^[A-Za-z0-9._~-]{1,512}$/;
+var GOOGLE_TAG_TIMEOUT = 150;
+var SYNC_TIMEOUT = 1e3;
+var PurchaseTrackingClient = class {
+  constructor(http, cartGuid, namespace) {
+    this.http = http;
+    this.cartGuid = cartGuid;
+    this.consent = {};
+    this.consentRevision = 0;
+    this.click = null;
+    this.revocations = /* @__PURE__ */ new Map();
+    this.storageKey = `cartgenie.purchase.tracking.${namespace}`;
+    this.offlinePurchases = new OfflinePurchaseReferences(namespace);
+  }
+  /** Update the browser consent choices supplied by the storefront. */
+  setConsent(consent) {
+    if (typeof window === "undefined") {
+      return Promise.resolve();
+    }
+    if (typeof consent.meta === "boolean" && consent.meta !== this.consent.meta) {
+      this.consent.meta = consent.meta;
+      this.consentRevision++;
+      if (!consent.meta) {
+        this.click = null;
+        try {
+          window.localStorage.removeItem(this.storageKey);
+        } catch {
+        }
+      }
+    }
+    if (typeof consent.ga4 === "boolean" && consent.ga4 !== this.consent.ga4) {
+      this.consent.ga4 = consent.ga4;
+      this.consentRevision++;
+    }
+    return this.sync();
+  }
+  /** Save the current attribution to the cart before leaving the storefront. */
+  sync() {
+    if (typeof window === "undefined") {
+      return Promise.resolve();
+    }
+    return bounded(async () => {
+      await Promise.all([this.syncCart(), this.revokeOfflinePurchases()]);
+    });
+  }
+  checkoutDenials() {
+    return PURCHASE_PROVIDERS.filter((provider) => this.consent[provider] === false);
+  }
+  syncCart() {
+    if (typeof window === "undefined" || Object.keys(this.consent).length === 0) {
+      return Promise.resolve();
+    }
+    let page;
+    let guid;
+    try {
+      page = new URL(window.location.href);
+      guid = this.cartGuid();
+    } catch {
+      return Promise.resolve();
+    }
+    if (page.protocol !== "http:" && page.protocol !== "https:") {
+      return Promise.resolve();
+    }
+    const click = this.consent.meta === true ? page.searchParams.get("fbclid") : null;
+    const fbclid = click && META_CLICK_ID.test(click) ? click : null;
+    if (!guid && !fbclid) {
+      return Promise.resolve();
+    }
+    const fullPath = page.origin + page.pathname;
+    const sourceUrl = fullPath.length <= 2048 ? fullPath : page.origin;
+    const key = JSON.stringify([guid, sourceUrl, this.consentRevision, fbclid]);
+    if (this.pending?.key === key) {
+      return this.pending.promise;
+    }
+    const previous = this.pending?.promise;
+    const promise = (previous ?? Promise.resolve()).then(() => {
+      if (this.pending?.key === key) {
+        return bounded(async (signal) => {
+          if (this.cartGuid() === guid) {
+            await this.save(guid, sourceUrl, fbclid, signal);
+          }
+        });
+      }
+    });
+    this.pending = { key, promise };
+    void promise.then(() => {
+      if (this.pending?.promise === promise) {
+        this.pending = void 0;
+      }
+    });
+    return promise;
+  }
+  /** Identifiers to reuse if the storefront sends its own browser Purchase events. */
+  async browserEventIds(result) {
+    const tracking = result.analytics?.purchase_tracking;
+    if (typeof window === "undefined" || !tracking || tracking.paid !== true || typeof tracking.event_id !== "string" || !tracking.event_id) {
+      return {};
+    }
+    const metaEventId = tracking.meta_event_id;
+    const pixelId = tracking.meta_pixel_id;
+    const checkMeta = this.consent.meta === true && !!pixelId && typeof metaEventId === "string" && !!metaEventId && metaEventId !== tracking.event_id;
+    let metaSettings;
+    if (checkMeta || !this.settings && this.consent.ga4 === true && typeof tracking.ga4 === "string") {
+      await bounded(async (signal) => {
+        metaSettings = await this.loadSettings(signal);
+      });
+    }
+    const eventIds = {};
+    const configuredMeasurementId = this.settings?.ga4_measurement_id;
+    const measurementId = tracking.ga4_measurement_id ?? configuredMeasurementId;
+    if (this.consent.ga4 === true && measurementId && configuredMeasurementId === measurementId && typeof tracking.ga4 === "string" && this.settings?.purchase_tracking?.ga4 !== false) {
+      const clientId = ga4ClientId(await googleTagValue(measurementId, "client_id"));
+      if (clientId && window.crypto?.subtle) {
+        const digest = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(clientId)).catch(() => null);
+        const hash = digest && Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+        if (this.consent.ga4 === true && hash === tracking.ga4) {
+          eventIds.ga4TransactionId = tracking.event_id;
+          eventIds.ga4MeasurementId = measurementId;
+          if (tracking.ga4_purchase?.transaction_id === tracking.event_id) {
+            eventIds.ga4Purchase = tracking.ga4_purchase;
+          }
+        }
+      }
+    }
+    if (this.consent.meta === true && checkMeta && metaSettings?.meta_pixel_id === pixelId && metaSettings?.purchase_tracking?.meta === true) {
+      eventIds.metaEventId = metaEventId;
+      eventIds.metaPixelId = pixelId;
+    }
+    return eventIds;
+  }
+  /** Keep the consent-revocable parts of a finalized offline purchase. */
+  rememberOfflinePurchase(guid, result) {
+    const tracking = result.analytics?.purchase_tracking;
+    if (typeof window === "undefined" || tracking?.paid !== false || tracking.event_id !== guid) {
+      return;
+    }
+    for (const provider of PURCHASE_PROVIDERS) {
+      if (tracking.revocable?.[provider] === true) {
+        this.offlinePurchases.remember(guid, provider);
+      }
+    }
+    void this.revokeOfflinePurchases();
+  }
+  revokeOfflinePurchases() {
+    const targets = /* @__PURE__ */ new Map();
+    const requests = /* @__PURE__ */ new Set();
+    for (const { guid, provider, withdrawing, retryAt } of this.offlinePurchases.references()) {
+      if (!withdrawing) {
+        if (this.consent[provider] !== false) {
+          continue;
+        }
+        this.offlinePurchases.withdraw(guid, provider);
+      }
+      const pending = this.revocations.get(`${provider}.${guid}`);
+      if (pending) {
+        requests.add(pending);
+      } else if (retryAt <= Date.now()) {
+        const providers = targets.get(guid) ?? [];
+        providers.push(provider);
+        targets.set(guid, providers);
+      }
+    }
+    for (const [guid, providers] of targets) {
+      const keys = providers.map((provider) => `${provider}.${guid}`);
+      let acknowledged = false;
+      const request = bounded(async (signal) => {
+        await Promise.resolve();
+        if (signal.aborted) {
+          return;
+        }
+        const body = Object.fromEntries(providers.map((provider) => [provider, { allowed: false }]));
+        const { status } = await this.http.requestRaw("PATCH", `/cart/${encodeURIComponent(guid)}/purchase-tracking`, {
+          signal,
+          body,
+          allowNoContent: true
+        });
+        if (status === 204) {
+          acknowledged = true;
+          for (const provider of providers) {
+            this.offlinePurchases.acknowledge(guid, provider);
+          }
+        }
+      }).then(() => {
+        if (!acknowledged) {
+          for (const provider of providers) {
+            this.offlinePurchases.defer(guid, provider);
+          }
+        }
+        for (const key of keys) {
+          this.revocations.delete(key);
+        }
+      });
+      for (const key of keys) {
+        this.revocations.set(key, request);
+      }
+      requests.add(request);
+    }
+    return Promise.all(requests).then(() => void 0);
+  }
+  captureClick(fbclid) {
+    if (!this.click) {
+      try {
+        const saved = JSON.parse(window.localStorage.getItem(this.storageKey) ?? "null");
+        if (saved && typeof saved.fbclid === "string" && META_CLICK_ID.test(saved.fbclid) && typeof saved.clicked_at === "number" && Number.isSafeInteger(saved.clicked_at) && saved.clicked_at <= Date.now() && Date.now() - saved.clicked_at < META_CLICK_LIFETIME) {
+          this.click = { fbclid: saved.fbclid, clicked_at: saved.clicked_at };
+        } else if (saved !== null) {
+          window.localStorage.removeItem(this.storageKey);
+        }
+      } catch {
+      }
+    }
+    const now = Date.now();
+    if (this.click && now - this.click.clicked_at >= META_CLICK_LIFETIME) {
+      this.click = null;
+      try {
+        window.localStorage.removeItem(this.storageKey);
+      } catch {
+      }
+    }
+    if (fbclid && META_CLICK_ID.test(fbclid) && fbclid !== this.click?.fbclid) {
+      this.click = { fbclid, clicked_at: now };
+      try {
+        window.localStorage.setItem(this.storageKey, JSON.stringify(this.click));
+      } catch {
+      }
+    }
+  }
+  async loadSettings(signal) {
+    const { body, status } = await this.http.requestRaw("GET", "/settings", { signal });
+    if (!signal.aborted) {
+      const settings = objectOf(body, "/settings", status);
+      this.settings ?? (this.settings = settings);
+      return settings;
+    }
+  }
+  async save(guid, sourceUrl, fbclid, signal) {
+    if (!this.settings && (this.consent.meta === true || this.consent.ga4 === true)) {
+      const denials = this.checkoutDenials();
+      if (guid && denials.length) {
+        await this.writeContext(guid, Object.fromEntries(denials.map((provider) => [provider, { allowed: false }])), signal).catch(() => void 0);
+      }
+      await this.loadSettings(signal).catch(() => void 0);
+    }
+    if (signal.aborted) {
+      return;
+    }
+    const enabled = this.settings?.purchase_tracking;
+    if (enabled?.meta && this.consent.meta === true) {
+      this.captureClick(fbclid);
+    }
+    if (!guid || this.cartGuid() !== guid) {
+      return;
+    }
+    const ga4 = enabled?.ga4 && this.consent.ga4 === true ? await ga4Identifiers(this.settings?.ga4_measurement_id) : void 0;
+    const metaAllowed = enabled?.meta && this.consent.meta === true;
+    const ga4Allowed = enabled?.ga4 && this.consent.ga4 === true;
+    const body = {
+      source_url: metaAllowed || ga4Allowed ? sourceUrl : void 0,
+      meta: metaAllowed ? this.metaAttribution() : this.consent.meta === false ? { allowed: false } : void 0,
+      ga4: ga4Allowed ? { allowed: true, ...ga4 } : this.consent.ga4 === false ? { allowed: false } : void 0
+    };
+    if (!body.meta && !body.ga4) {
+      return;
+    }
+    await this.writeContext(guid, body, signal);
+  }
+  async writeContext(guid, body, signal) {
+    if (signal.aborted || this.cartGuid() !== guid) {
+      return;
+    }
+    const encoded = JSON.stringify(body);
+    if (this.synced?.guid === guid && this.synced.body === encoded) {
+      return;
+    }
+    await this.http.requestRaw("PATCH", `/cart/${encodeURIComponent(guid)}/purchase-tracking`, {
+      signal,
+      body,
+      allowNoContent: true
+    });
+    if (!signal.aborted && this.cartGuid() === guid) {
+      this.synced = { guid, body: encoded };
+    }
+  }
+  metaAttribution() {
+    const cookie = readCookie("_fbc");
+    const fbc = cookie && cookie.length <= 600 && /^fb\.\d+\.\d{13}\.[A-Za-z0-9._~-]+$/.test(cookie) && (!this.click || cookie.split(".").slice(3).join(".") === this.click.fbclid) ? cookie : void 0;
+    const browserId = readCookie("_fbp");
+    const fbp = browserId && browserId.length <= 120 && /^fb\.\d+\.\d{13}\.\d+$/.test(browserId) ? browserId : void 0;
+    return { allowed: true, ...this.click, fbc, fbp };
+  }
+};
+async function ga4Identifiers(measurementId) {
+  const [clientId, sessionId] = measurementId ? await Promise.all([
+    googleTagValue(measurementId, "client_id"),
+    googleTagValue(measurementId, "session_id")
+  ]) : [];
+  const normalizedSession = typeof sessionId === "string" && /^\d+$/.test(sessionId) ? Number(sessionId) : sessionId;
+  const validSession = typeof normalizedSession === "number" && Number.isSafeInteger(normalizedSession) && normalizedSession > 0;
+  return {
+    client_id: ga4ClientId(clientId) ?? ga4ClientId(readCookie("_ga")),
+    session_id: validSession ? normalizedSession : void 0
+  };
+}
+function ga4ClientId(value) {
+  return typeof value === "string" && value.length <= 100 ? /^(?:GA\d+\.\d+\.)?([1-9]\d*\.[1-9]\d*)$/.exec(value)?.[1] : void 0;
+}
+function googleTagValue(measurementId, field) {
+  const tag = typeof window === "undefined" ? void 0 : window.gtag;
+  if (typeof tag !== "function") {
+    return Promise.resolve(void 0);
+  }
+  return new Promise((resolve) => {
+    const timeout = setTimeout(() => resolve(void 0), GOOGLE_TAG_TIMEOUT);
+    const complete = (value) => {
+      clearTimeout(timeout);
+      resolve(value);
+    };
+    try {
+      tag("get", measurementId, field, complete);
+    } catch {
+      complete(void 0);
+    }
+  });
+}
+function readCookie(name) {
+  try {
+    const match = document.cookie.split(";").map((pair) => pair.trim()).find((pair) => pair.startsWith(`${name}=`));
+    return match ? decodeURIComponent(match.slice(name.length + 1)) : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function bounded(operation) {
+  const abort = new AbortController();
+  let timeout;
+  const deadline = new Promise((resolve) => {
+    timeout = setTimeout(() => {
+      abort.abort();
+      resolve();
+    }, SYNC_TIMEOUT);
+  });
+  return Promise.race([operation(abort.signal).catch(() => void 0), deadline]).finally(() => clearTimeout(timeout));
+}
+
 // src/resources/cart.ts
 var CartResource = class {
-  constructor(http, storage) {
+  constructor(http, storage, onCartAvailable) {
     this.http = http;
     this.storage = storage;
+    this.onCartAvailable = onCartAvailable;
     this.chain = Promise.resolve();
   }
   get guid() {
@@ -315,7 +786,7 @@ var CartResource = class {
         query: { checkout: 1 },
         signal: options.signal
       });
-      return cartOf(body, endpoint, status);
+      return this.notifyCartAvailable(cartOf(body, endpoint, status));
     });
   }
   updateItem(itemId, quantity) {
@@ -326,7 +797,7 @@ var CartResource = class {
           query: { checkout: 1 },
           body: { quantity }
         });
-        return cartOf(body, endpoint, status);
+        return this.notifyCartAvailable(cartOf(body, endpoint, status));
       })
     );
   }
@@ -335,7 +806,7 @@ var CartResource = class {
       () => this.forgetStoredCartOn404(async () => {
         const endpoint = `/cart/${this.encodedGuid()}/item/${itemId}`;
         const { status, body } = await this.http.requestRaw("DELETE", endpoint, { query: { checkout: 1 } });
-        return cartOf(body, endpoint, status);
+        return this.notifyCartAvailable(cartOf(body, endpoint, status));
       })
     );
   }
@@ -354,7 +825,7 @@ var CartResource = class {
           query: { checkout: 1 },
           body: { coupon }
         });
-        return cartOf(body, endpoint, status);
+        return this.notifyCartAvailable(cartOf(body, endpoint, status));
       } catch (error) {
         if (!(error instanceof CartGenieError) || error.status !== 404) {
           throw error;
@@ -369,7 +840,7 @@ var CartResource = class {
       () => this.forgetStoredCartOn404(async () => {
         const endpoint = `/cart/${this.encodedGuid()}/coupon`;
         const { status, body } = await this.http.requestRaw("DELETE", endpoint, { query: { checkout: 1 } });
-        return cartOf(body, endpoint, status);
+        return this.notifyCartAvailable(cartOf(body, endpoint, status));
       })
     );
   }
@@ -396,7 +867,7 @@ var CartResource = class {
       });
       const cart = cartOf(responseBody, endpoint, status);
       this.storage.set(cart.guid);
-      return cart;
+      return this.notifyCartAvailable(cart);
     } catch (error) {
       if (error instanceof CartGenieError && error.status === 404) {
         this.storage.clear();
@@ -412,6 +883,10 @@ var CartResource = class {
     });
     const cart = cartOf(responseBody, "/cart/item", status);
     this.storage.set(cart.guid);
+    return this.notifyCartAvailable(cart);
+  }
+  notifyCartAvailable(cart) {
+    this.onCartAvailable?.();
     return cart;
   }
   async forgetStoredCartOn404(operation) {
@@ -512,9 +987,10 @@ function toPaymentOptions(methods, context = {}) {
 
 // src/resources/checkout.ts
 var Checkout = class {
-  constructor(http, cart) {
+  constructor(http, cart, purchaseTracking) {
     this.http = http;
     this.cart = cart;
+    this.purchaseTracking = purchaseTracking;
     this.placing = false;
   }
   /**
@@ -638,14 +1114,31 @@ var Checkout = class {
     }
     this.placing = true;
     try {
-      const endpoint = `/cart/${this.cart.encodedGuid()}/checkout`;
+      const guid = this.cart.requireGuid();
+      const endpoint = `/cart/${encodeURIComponent(guid)}/checkout`;
+      if (this.purchaseTracking) {
+        await this.purchaseTracking.sync();
+        if (this.cart.guid !== guid) {
+          throw new CartGenieError("The cart changed during checkout preparation. Review the current cart before placing the order.", 0);
+        }
+      }
+      const { purchase_tracking_denials: callerDenials, ...checkoutBody } = input;
+      const denials = [.../* @__PURE__ */ new Set([
+        ...this.purchaseTracking?.checkoutDenials() ?? [],
+        ...Array.isArray(callerDenials) ? callerDenials.filter((provider) => provider === "meta" || provider === "ga4") : []
+      ])];
       const { status, body } = await this.http.requestRaw("POST", endpoint, {
-        body: input,
+        body: denials.length ? { ...checkoutBody, purchase_tracking_denials: denials } : checkoutBody,
         headers: options.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : void 0
       });
       const result = placeOrderResultOf(body, endpoint, status);
       if (result.payment?.state === "success") {
-        this.cart.reset();
+        if (this.cart.guid === guid) {
+          this.cart.reset();
+        }
+        if (input.payment_method === "offline") {
+          this.purchaseTracking?.rememberOfflinePurchase(guid, result);
+        }
       }
       return result;
     } finally {
@@ -656,14 +1149,20 @@ var Checkout = class {
 
 // src/resources/orders.ts
 var Orders = class {
-  constructor(http) {
+  constructor(http, purchaseTracking) {
     this.http = http;
+    this.purchaseTracking = purchaseTracking;
   }
   /** Fetch an order by its id (e.g. from a confirmation deep-link or webhook payload). */
   async get(orderId, options = {}) {
-    const endpoint = `/order/${encodeURIComponent(String(orderId))}`;
+    const id = String(orderId);
+    const endpoint = `/order/${encodeURIComponent(id)}`;
     const { status, body } = await this.http.requestRaw("GET", endpoint, { signal: options.signal });
-    return objectOf(body, endpoint, status);
+    const order = orderOf(body, endpoint, status);
+    if (this.purchaseTracking) {
+      this.purchaseTracking.rememberOfflinePurchase(id, order);
+    }
+    return order;
   }
 };
 
@@ -903,12 +1402,17 @@ var CartGenie = class {
       apiKey: config.apiKey,
       fetch: config.fetch
     });
-    const storage = config.storage ?? defaultStorage(fingerprint(`${baseUrl}|${config.apiKey}`));
+    const namespace = fingerprint(`${baseUrl}|${config.apiKey}`);
+    const storage = config.storage ?? defaultStorage(namespace);
+    const purchaseTracking = config.purchaseTracking ? new PurchaseTrackingClient(http, () => storage.get(), namespace) : void 0;
+    this.purchaseTracking = purchaseTracking;
     this.products = new Products(http);
     this.categories = new Categories(http);
-    this.cart = new CartResource(http, storage);
-    this.checkout = new Checkout(http, this.cart);
-    this.orders = new Orders(http);
+    this.cart = new CartResource(http, storage, purchaseTracking ? () => {
+      void purchaseTracking.sync();
+    } : void 0);
+    this.checkout = new Checkout(http, this.cart, purchaseTracking);
+    this.orders = new Orders(http, purchaseTracking);
   }
 };
 function fingerprint(value) {

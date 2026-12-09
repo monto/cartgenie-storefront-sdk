@@ -679,6 +679,7 @@ async function mountPayPalExpress({
     fundingSource: paypal.FUNDING.PAYPAL,
     async createOrder() {
       status.textContent = '';
+      await cartgenie.purchaseTracking?.sync();
       const { id } = await postPayPalCallback('create-order');
       if (!id) throw new Error('CartGenie did not return a PayPal order ID.');
       return id;
@@ -801,9 +802,55 @@ Per-gateway additions — branch only on `type`, guided by `payload`:
 - `offline` — add `"offline_payment_method": "<custom attribute of the chosen method>"` (available methods are in the gateway's `data`).
 - `paypal` / `test-paypal` — PayPal flow; follow the redirect returned in the response.
 
+### Purchase attribution
+
+Enable purchase attribution on the browser SDK after configuring Meta CAPI or GA4 Measurement Protocol in CartGenie. Call `setConsent()` with the shopper's choices from your consent manager when each page starts and whenever those choices change.
+
+```ts
+import { CartGenie, type PurchaseTrackingConsent } from '@cartgenie/storefront';
+
+const cartgenie = new CartGenie({ apiKey: storefrontKey, purchaseTracking: true });
+
+function onTrackingConsentChanged(choices: PurchaseTrackingConsent) {
+  // Pass { meta: true } or { ga4: true } only when the shopper allows that destination.
+  return cartgenie.purchaseTracking?.setConsent(choices);
+}
+```
+
+The SDK captures a permitted Meta click when the store has Meta configured and consent is supplied on the landing page. With first-party storage available, it keeps the click across navigation on that origin. It attaches the click or available GA4 identifiers to the cart when it becomes available and before `checkout.placeOrder()`. Values omitted from `setConsent()` keep their current choice. An explicit `false` withdraws consent for that destination on the active cart and on unpaid offline purchases the SDK has received through checkout or an order receipt. Place Order carries the SDK's explicit refusals even if a prior tracking request failed. With first-party storage available on the same origin, the SDK keeps pending offline withdrawals across page loads and retries them when tracking next syncs. A later grant applies to the active cart and future carts.
+
+Call `await cartgenie.purchaseTracking?.sync()` before navigating directly to a hosted checkout or starting a payment flow that bypasses `checkout.placeOrder()`. The sync has a time limit and the shopper can continue if the tracking request fails. CartGenie uses the saved context to send purchases after payment is confirmed.
+
+If the storefront sends browser purchases, use `browserEventIds(result)` with the Place Order result to target the same destinations as CartGenie's server-side purchase. Use your existing purchase data for `metaPurchaseData` and the SDK's `ga4Purchase` for GA4.
+
+```ts
+const events = await cartgenie.purchaseTracking?.browserEventIds(result);
+if (events?.metaEventId && events.metaPixelId) {
+  fbq('trackSingle', events.metaPixelId, 'Purchase', metaPurchaseData, { eventID: events.metaEventId });
+}
+if (events?.ga4Purchase && events.ga4MeasurementId) {
+  gtag('event', 'purchase', { ...events.ga4Purchase, send_to: events.ga4MeasurementId });
+}
+```
+
+The helper checks that payment is confirmed and the shopper permits the event. It checks the current Pixel settings before returning the Meta identifiers and verifies the browser client and stream for GA4. The settings request has a time limit. The storefront fires the browser events when the corresponding data is available.
+
+After a payment redirect or when payment is confirmed later, fetch the order using its GUID. `orders.get()` exposes the same optional purchase tracking data as Place Order. With purchase tracking enabled, a matching unpaid offline receipt also lets the SDK apply the shopper's withdrawal to the original checkout. Use the paid receipt with the same helper and dispatch each browser purchase once per returned event ID.
+
+```ts
+const receipt = await cartgenie.orders.get(orderGuid);
+const events = await cartgenie.purchaseTracking?.browserEventIds(receipt);
+```
+
+For direct API callers, `GET /settings` includes optional `data.purchase_tracking` with boolean `meta` and `ga4` capabilities. `PATCH /cart/{cart}/purchase-tracking` saves permitted context and returns HTTP `204`. Use the same storefront authorization as the cart. Send `source_url` as the storefront page URL without its query or fragment. Each included destination takes `allowed`. Meta also accepts `fbclid`, `clicked_at` in Unix milliseconds, `fbc` and `fbp`. GA4 also accepts `client_id` and `session_id`. Place Order and the order receipt can include `analytics.purchase_tracking`. A paid order eligible for paired Meta tracking includes `meta_event_id` for the Pixel's `eventID` and `meta_pixel_id` for the destination. Use `ga4_purchase.transaction_id` for a paired GA4 purchase.
+
+Place Order accepts an optional `purchase_tracking_denials` array containing `"meta"`, `"ga4"`, or both. Include a destination only when the shopper explicitly declined it. The SDK forwards explicit denials and combines them with refusals supplied through `setConsent()` when SDK tracking is enabled. CartGenie applies these refusals before payment processing, including if the preceding tracking PATCH failed.
+
+The optional `analytics.purchase_tracking.revocable` map on a placed, unpaid offline order names the destinations whose saved consent can be withdrawn. Send `{ allowed: false }` for each withdrawn destination to the original cart's purchase tracking endpoint. Keep that reference separate from the shopper's current cart. The SDK pauses unsuccessful retries for one minute and keeps the withdrawal pending until the endpoint acknowledges it.
+
 ### Retries and idempotency
 
-Send an `Idempotency-Key` header with Place Order (any stable string, one per checkout attempt; reuse it when retrying after a timeout). When a headless store receives a retry whose key already produced an order, the API replays the original response — marked with an `Idempotency-Replay: true` header — instead of creating a duplicate order or answering 404 for the finalized cart. Successful order responses are replayable for 24 hours. A failed payment can be retried with the same key.
+Send an `Idempotency-Key` header with Place Order. Use any stable string, one per checkout attempt, and reuse it after a timeout. When a retry's key already produced an order, the API returns the same order and payment result with the `Idempotency-Replay: true` header. Purchase pairing respects the shopper's current tracking refusals. Successful order responses are replayable for 24 hours. A failed payment can be retried with the same key.
 
 ### Result
 
@@ -819,7 +866,7 @@ The response carries the updated cart in `data`, plus two top-level keys: `payme
 
 Treat every state other than `success` and `redirect` as a failed payment — the cart stays open and the shopper can try again.
 
-After `success`, discard the stored cart guid — the cart is finalized and must not receive further requests.
+After `success`, discard the active cart guid for shopping and checkout. Keep any offline purchase reference used for consent withdrawal separately.
 
 `GET /order/{order}` returns an order by id (for confirmation deep-links or webhook-driven flows).
 

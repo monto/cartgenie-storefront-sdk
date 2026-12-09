@@ -289,6 +289,8 @@ export interface PlaceOrderInput {
   card?: { number: string; expiry_month: number | string; expiry_year: number | string; cvv: string };
   stripe_payment_method?: string;
   offline_payment_method?: string;
+  /** Providers the shopper explicitly declined for this purchase. */
+  purchase_tracking_denials?: Array<'meta' | 'ga4'>;
   /**
    * Where the platform sends the shopper after a redirect payment method
    * (Klarna, iDEAL, …) completes on the provider's site. Match the scheme,
@@ -300,7 +302,41 @@ export interface PlaceOrderInput {
   [key: string]: unknown;
 }
 
-export interface PlaceOrderResult {
+export interface PurchaseTrackingStatus {
+  paid: boolean;
+  event_id: string;
+  /** Legacy server pairing field. Use meta_event_id for Meta Purchase. */
+  meta?: boolean;
+  meta_event_id?: string;
+  meta_pixel_id?: string;
+  ga4?: false | string;
+  ga4_measurement_id?: string;
+  ga4_purchase?: Ga4Purchase;
+  revocable?: { meta?: true; ga4?: true };
+}
+
+export interface Ga4Purchase {
+  transaction_id: string;
+  currency: string;
+  value: number;
+  shipping: number;
+  tax: number;
+  coupon?: string;
+  items: Array<{
+    item_id: string;
+    item_group_id?: string;
+    item_name: string;
+    price: number;
+    quantity: number;
+    discount?: number;
+  }>;
+}
+
+export interface PurchaseTrackingResult {
+  analytics?: { purchase_tracking?: PurchaseTrackingStatus; [key: string]: unknown };
+}
+
+export interface PlaceOrderResult extends PurchaseTrackingResult {
   /** The updated cart resource. */
   data?: Cart;
   payment?: {
@@ -359,7 +395,7 @@ export interface ShippingMethod {
   [key: string]: unknown;
 }
 
-export interface Order {
+export interface Order extends PurchaseTrackingResult {
   id?: number;
   name?: string;
   [key: string]: unknown;

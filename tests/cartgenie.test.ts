@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { createHash, webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CartGenie,
@@ -10,6 +11,7 @@ import {
   payWithWallet,
   probeWalletSupport,
   type CartStorage,
+  type Ga4Purchase,
   type PaymentOption,
   type PlaceOrderInput,
   type PlaceOrderResult,
@@ -380,7 +382,7 @@ describe('CartGenie SDK', () => {
     const order = await sdk.orders.get(42);
 
     expect(call(fetchMock, 0)[0]).toBe(`${BASE}/order/42`);
-    expect(order.name).toBe('#1001');
+    expect(order).toEqual({ id: 42, name: '#1001' });
   });
 
   it('runs the checkout steps against the persisted cart', async () => {
@@ -503,6 +505,703 @@ describe('checkout safety', () => {
 
     await sdk.checkout.placeOrder({ customer_email: 'x@example.com', payment_method: 'dummy' });
     expect(sdk.cart.guid).toBeNull();
+  });
+});
+
+describe('purchase tracking', () => {
+  const cart = { guid: 'CART1', items: [] };
+  const settings = {
+    data: { purchase_tracking: { meta: true, ga4: true }, ga4_measurement_id: 'G-PURCHASE', meta_pixel_id: '123456789' },
+  };
+  const landing = 'https://store.example.com/product?fbclid=first-click&other=private#section';
+  const checkoutPage = 'https://store.example.com/checkout?coupon=VALUE';
+  let page: { location: { href: string }; crypto: typeof webcrypto; gtag?: ReturnType<typeof vi.fn> };
+  let cookies: { cookie: string };
+  let persisted: Map<string, string>;
+
+  beforeEach(() => {
+    persisted = new Map();
+    page = { location: { href: landing }, crypto: webcrypto };
+    cookies = { cookie: '' };
+    vi.stubGlobal('window', Object.assign(page, { localStorage: {
+      get length() { return persisted.size; },
+      key: (index: number) => Array.from(persisted.keys())[index] ?? null,
+      getItem: (key: string) => persisted.get(key) ?? null,
+      setItem: (key: string, value: string) => persisted.set(key, value),
+      removeItem: (key: string) => persisted.delete(key),
+    } }));
+    vi.stubGlobal('document', cookies);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function storefront(fetchMock: ReturnType<typeof vi.fn>, storage = memoryStorage(), apiKey = 'pk_test', baseUrl = BASE) {
+    return new CartGenie({
+      baseUrl,
+      apiKey,
+      storage,
+      fetch: fetchMock as unknown as typeof fetch,
+      purchaseTracking: true,
+    });
+  }
+
+  it('keeps browser capture and tracking calls disabled until the storefront supplies consent', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({ data: cart }, 201));
+    const sdk = storefront(fetchMock);
+
+    await sdk.cart.addItem({ product_variant_id: 11 });
+    await sdk.purchaseTracking?.sync();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(persisted.size).toBe(0);
+  });
+
+  it('skips the tracking endpoint when the store settings contain no purchase integrations', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ data: { ga4_measurement_id: 'G-PURCHASE' } }))
+      .mockResolvedValueOnce(jsonResponse({ data: cart }, 201))
+      .mockResolvedValueOnce(jsonResponse({ data: cart, payment: { state: 'success' } }));
+    const sdk = storefront(fetchMock);
+
+    await sdk.purchaseTracking?.setConsent({ meta: true, ga4: true });
+    await sdk.cart.addItem({ product_variant_id: 11 });
+    await sdk.checkout.placeOrder({ customer_email: 'user@example.com', payment_method: 'dummy' });
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      `${BASE}/settings`, `${BASE}/cart/item?checkout=1`, `${BASE}/cart/CART1/checkout`,
+    ]);
+    expect(persisted.size).toBe(0);
+  });
+
+  it('carries the first Meta click across navigation and saves permitted matching data before payment', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ data: cart }, 201))
+      .mockResolvedValueOnce(jsonResponse(settings))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(jsonResponse({ data: cart, payment: { state: 'success' } }));
+    const landingFetch = vi.fn().mockResolvedValueOnce(jsonResponse(settings));
+    await storefront(landingFetch).purchaseTracking?.setConsent({ meta: true });
+    expect(call(landingFetch, 0)[0]).toBe(`${BASE}/settings`);
+    expect(landingFetch).toHaveBeenCalledTimes(1);
+
+    const stored = JSON.parse(Array.from(persisted.values())[0]!);
+    page.location.href = checkoutPage;
+    cookies.cookie = '_fbc=fb.1.1700000000000.different-click; _fbp=fb.1.1700000000000.456';
+    page.gtag = vi.fn((_command, _target, field, complete) => complete(field === 'client_id' ? '123.456' : 1700000000));
+
+    const sdk = storefront(fetchMock);
+    await sdk.purchaseTracking?.setConsent({ meta: true, ga4: true });
+    await sdk.cart.addItem({ product_variant_id: 11 });
+    await sdk.checkout.placeOrder({ customer_email: 'user@example.com', payment_method: 'dummy' });
+
+    const [url, request] = call(fetchMock, 2);
+    expect(url).toBe(`${BASE}/cart/CART1/purchase-tracking`);
+    expect(request.headers.Authorization).toBe('Bearer pk_test');
+    expect(JSON.parse(request.body)).toEqual({
+      source_url: 'https://store.example.com/checkout',
+      meta: { allowed: true, fbclid: 'first-click', clicked_at: stored.clicked_at, fbp: 'fb.1.1700000000000.456' },
+      ga4: { allowed: true, client_id: '123.456', session_id: 1700000000 },
+    });
+    expect(page.gtag).toHaveBeenCalledWith('get', 'G-PURCHASE', 'client_id', expect.any(Function));
+    expect(call(fetchMock, 3)[0]).toBe(`${BASE}/cart/CART1/checkout`);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('withdraws only the selected category and never restores a stored click from another store', async () => {
+    await storefront(vi.fn().mockResolvedValueOnce(jsonResponse(settings))).purchaseTracking?.setConsent({ meta: true });
+    page.location.href = checkoutPage;
+    cookies.cookie = '_ga=GA1.1.123.456';
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(settings))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const storage = memoryStorage();
+    storage.set('CART1');
+    const sdk = storefront(fetchMock, storage, 'pk_other');
+
+    await sdk.purchaseTracking?.setConsent({ meta: true, ga4: true });
+    await sdk.purchaseTracking?.setConsent({ meta: false });
+
+    expect(JSON.parse(call(fetchMock, 1)[1].body).meta).toEqual({ allowed: true });
+    expect(JSON.parse(call(fetchMock, 2)[1].body)).toMatchObject({
+      meta: { allowed: false },
+      ga4: { allowed: true, client_id: '123.456' },
+    });
+  });
+
+  it('retains the landing click when the cart is created while store settings are loading', async () => {
+    const storage = memoryStorage();
+    let finishSettings!: (reply: Response) => void;
+    let signalSettings!: () => void;
+    const settingsStarted = new Promise<void>((resolve) => { signalSettings = resolve; });
+    const pendingSettings = new Promise<Response>((resolve) => { finishSettings = resolve; });
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(() => { signalSettings(); return pendingSettings; })
+      .mockResolvedValueOnce(jsonResponse({ data: cart }, 201))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const sdk = storefront(fetchMock, storage);
+    const consent = sdk.purchaseTracking?.setConsent({ meta: true });
+    await settingsStarted;
+
+    page.location.href = checkoutPage;
+    await sdk.cart.addItem({ product_variant_id: 11 });
+    finishSettings(jsonResponse(settings));
+    await Promise.all([consent, sdk.purchaseTracking?.sync()]);
+
+    expect(JSON.parse(call(fetchMock, 2)[1].body).meta).toMatchObject({ allowed: true, fbclid: 'first-click' });
+  });
+
+  it('keeps checkout working when a tracking request hangs', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(settings))
+      .mockResolvedValueOnce(jsonResponse({ data: cart }, 201))
+      .mockImplementationOnce(() => new Promise<Response>(() => {}))
+      .mockResolvedValueOnce(jsonResponse({ data: cart, payment: { state: 'success' } }));
+    const sdk = storefront(fetchMock);
+    await sdk.purchaseTracking?.setConsent({ meta: true });
+    await sdk.cart.addItem({ product_variant_id: 11 });
+
+    const order = sdk.checkout.placeOrder(
+      { customer_email: 'user@example.com', payment_method: 'dummy' },
+      { idempotencyKey: 'checkout-key' },
+    );
+    await vi.advanceTimersByTimeAsync(1000);
+
+    await expect(order).resolves.toMatchObject({ payment: { state: 'success' } });
+    expect(call(fetchMock, 3)[1].headers['Idempotency-Key']).toBe('checkout-key');
+    expect(sdk.cart.guid).toBeNull();
+  });
+
+  it('sends checkout denials even when the configured destination is unavailable and the PATCH fails', async () => {
+    const storage = memoryStorage();
+    storage.set('CART1');
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ data: { purchase_tracking: { meta: false, ga4: true }, ga4_measurement_id: 'G-PURCHASE' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(jsonResponse({ message: 'Please retry' }, 503))
+      .mockResolvedValueOnce(jsonResponse({ message: 'Please retry' }, 503))
+      .mockResolvedValueOnce(jsonResponse({ payment: { state: 'success' } }));
+    const sdk = storefront(fetchMock, storage);
+    await sdk.purchaseTracking?.setConsent({ ga4: true });
+    await sdk.purchaseTracking?.setConsent({ meta: false });
+
+    await sdk.checkout.placeOrder({
+      customer_email: 'user@example.com', payment_method: 'dummy', purchase_tracking_denials: ['ga4', 'meta'],
+    });
+
+    expect(JSON.parse(call(fetchMock, 2)[1].body).meta).toEqual({ allowed: false });
+    expect(JSON.parse(call(fetchMock, 3)[1].body).meta).toEqual({ allowed: false });
+    expect(call(fetchMock, 4)[0]).toBe(`${BASE}/cart/CART1/checkout`);
+    expect(JSON.parse(call(fetchMock, 4)[1].body).purchase_tracking_denials).toEqual(['meta', 'ga4']);
+  });
+
+  it('forwards an explicit checkout denial with SDK purchase tracking disabled', async () => {
+    const storage = memoryStorage();
+    storage.set('CART1');
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({ payment: { state: 'success' } }));
+    const sdk = new CartGenie({ apiKey: 'token', baseUrl: BASE, fetch: fetchMock, storage });
+
+    await sdk.checkout.placeOrder({
+      customer_email: 'user@example.com', payment_method: 'offline', purchase_tracking_denials: ['meta'],
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(call(fetchMock, 0)[1].body).purchase_tracking_denials).toEqual(['meta']);
+  });
+
+  it('allocates a fresh request deadline to the newest choice after a slow previous update', async () => {
+    vi.useFakeTimers();
+    const storage = memoryStorage();
+    storage.set('CART1');
+    let acknowledge!: (reply: Response) => void;
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(settings))
+      .mockImplementationOnce(() => new Promise<Response>(() => {}))
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { acknowledge = resolve; }));
+    const sdk = storefront(fetchMock, storage);
+    const grant = sdk.purchaseTracking?.setConsent({ meta: true });
+    await vi.advanceTimersByTimeAsync(50);
+    const withdrawal = sdk.purchaseTracking?.setConsent({ meta: false });
+
+    await vi.advanceTimersByTimeAsync(1200);
+    await Promise.all([grant, withdrawal]);
+
+    expect(JSON.parse(call(fetchMock, 2)[1].body)).toEqual({ meta: { allowed: false } });
+    expect(fetchMock.mock.calls[2]?.[1]?.signal.aborted).toBe(false);
+    acknowledge(new Response(null, { status: 204 }));
+    await sdk.purchaseTracking?.sync();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not submit the checkout when the cart changes while tracking is syncing', async () => {
+    const storage = memoryStorage();
+    storage.set('CART1');
+    let finishTracking!: (reply: Response) => void;
+    let signalTracking!: () => void;
+    const trackingStarted = new Promise<void>((resolve) => { signalTracking = resolve; });
+    const pendingTracking = new Promise<Response>((resolve) => { finishTracking = resolve; });
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse(settings)).mockImplementationOnce(() => {
+      signalTracking();
+      return pendingTracking;
+    });
+    const sdk = storefront(fetchMock, storage);
+    const sync = sdk.purchaseTracking?.setConsent({ meta: true });
+    await trackingStarted;
+
+    const result = sdk.checkout.placeOrder({ customer_email: 'user@example.com', payment_method: 'dummy' });
+    const assertion = expect(result).rejects.toThrow('The cart changed during checkout preparation');
+    storage.set('CART2');
+    finishTracking(new Response(null, { status: 204 }));
+
+    await Promise.all([sync, assertion]);
+    expect(sdk.cart.guid).toBe('CART2');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a replacement cart when the submitted cart succeeds', async () => {
+    const storage = memoryStorage();
+    storage.set('CART1');
+    let finishCheckout!: (reply: Response) => void;
+    let signalCheckout!: () => void;
+    const checkoutStarted = new Promise<void>((resolve) => { signalCheckout = resolve; });
+    const pendingCheckout = new Promise<Response>((resolve) => { finishCheckout = resolve; });
+    const fetchMock = vi.fn().mockImplementationOnce(() => { signalCheckout(); return pendingCheckout; });
+    const sdk = storefront(fetchMock, storage);
+    const result = sdk.checkout.placeOrder({ customer_email: 'user@example.com', payment_method: 'dummy' });
+    await checkoutStarted;
+
+    storage.set('CART2');
+    finishCheckout(jsonResponse({ payment: { state: 'success' } }));
+
+    await expect(result).resolves.toMatchObject({ payment: { state: 'success' } });
+    expect(sdk.cart.guid).toBe('CART2');
+  });
+
+  it('only pairs paid browser events and requires the actual matching GA4 client id', async () => {
+    page.gtag = vi.fn((_command, _target, field, complete) => complete(field === 'client_id' ? '123.456' : 1700000000));
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(settings))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockImplementation(() => Promise.resolve(jsonResponse(settings)));
+    const storage = memoryStorage();
+    storage.set('CART1');
+    const sdk = storefront(fetchMock, storage);
+    await sdk.purchaseTracking?.setConsent({ meta: true, ga4: true });
+
+    const purchase: Ga4Purchase = {
+      transaction_id: 'CART1', currency: 'USD', value: 25, shipping: 3, tax: 2,
+      items: [{ item_id: 'V2', item_group_id: 'P1', item_name: 'T-shirt', price: 25, quantity: 1 }],
+    };
+    const tracking = {
+      event_id: 'CART1', meta: false, meta_event_id: 'META1', meta_pixel_id: '123456789',
+      ga4: createHash('sha256').update('123.456').digest('hex'), ga4_measurement_id: 'G-PURCHASE', ga4_purchase: purchase,
+    };
+    const order = (paid: boolean) => ({ analytics: { purchase_tracking: { paid, ...tracking } } });
+
+    await expect(sdk.purchaseTracking?.browserEventIds(order(false))).resolves.toEqual({});
+    await expect(sdk.purchaseTracking?.browserEventIds(order(true))).resolves.toEqual({
+      metaEventId: 'META1', metaPixelId: '123456789', ga4TransactionId: 'CART1', ga4MeasurementId: 'G-PURCHASE', ga4Purchase: purchase,
+    });
+    page.gtag = vi.fn((_command, _target, _field, complete) => complete('999.456'));
+    await expect(sdk.purchaseTracking?.browserEventIds(order(true))).resolves.toEqual({ metaEventId: 'META1', metaPixelId: '123456789' });
+  });
+
+  it('skips the paired GA4 event when the checkout destination differs from the configured browser stream', async () => {
+    page.gtag = vi.fn((_command, _target, field, complete) => complete(field === 'client_id' ? '123.456' : 1700000000));
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(settings))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(jsonResponse(settings));
+    const storage = memoryStorage();
+    storage.set('CART1');
+    const sdk = storefront(fetchMock, storage);
+    await sdk.purchaseTracking?.setConsent({ meta: true, ga4: true });
+    page.gtag.mockClear();
+
+    const result = { analytics: { purchase_tracking: {
+      paid: true, event_id: 'CART1', meta: false, meta_event_id: 'META1', meta_pixel_id: '123456789',
+      ga4: createHash('sha256').update('123.456').digest('hex'), ga4_measurement_id: 'G-OTHER',
+    } } };
+
+    await expect(sdk.purchaseTracking?.browserEventIds(result)).resolves.toEqual({ metaEventId: 'META1', metaPixelId: '123456789' });
+    expect(page.gtag).not.toHaveBeenCalled();
+  });
+
+  it('preserves paid tracking from the order envelope and pairs browser events using that receipt', async () => {
+    page.location.href = checkoutPage;
+    page.gtag = vi.fn((_command, _target, _field, complete) => complete('123.456'));
+    const analytics = { purchase_tracking: {
+      paid: true, event_id: 'CART1', meta: false, meta_event_id: 'META1', meta_pixel_id: '123456789',
+      ga4: createHash('sha256').update('123.456').digest('hex'), ga4_measurement_id: 'G-PURCHASE',
+    } };
+    const existingAnalytics = {
+      legacy_total: 40,
+      source: 'order',
+      purchase_tracking: { paid: false, event_id: 'LEGACY' },
+    };
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({
+      data: { name: '#1001', analytics: existingAnalytics },
+      analytics: { ...analytics, source: 'envelope', provider_status: 'paired' },
+    })).mockResolvedValueOnce(jsonResponse(settings));
+    const sdk = storefront(fetchMock);
+    await sdk.purchaseTracking?.setConsent({ meta: true, ga4: true });
+
+    const receipt = await sdk.orders.get('CART1');
+
+    expect(receipt.analytics).toEqual({ ...existingAnalytics, ...analytics, provider_status: 'paired' });
+    expect(receipt.name).toBe('#1001');
+    expect(call(fetchMock, 0)[0]).toBe(`${BASE}/order/CART1`);
+    await expect(sdk.purchaseTracking?.browserEventIds(receipt)).resolves.toEqual({
+      metaEventId: 'META1', metaPixelId: '123456789', ga4TransactionId: 'CART1', ga4MeasurementId: 'G-PURCHASE',
+    });
+    expect(call(fetchMock, 1)[0]).toBe(`${BASE}/settings`);
+  });
+
+  it.each([undefined, 'CART1'])('skips Meta pairing without a separate event ID (%s)', async (metaEventId) => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse(settings));
+    const sdk = storefront(fetchMock);
+    await sdk.purchaseTracking?.setConsent({ meta: true });
+
+    const result = { analytics: { purchase_tracking: {
+      paid: true, event_id: 'CART1', meta: true, meta_event_id: metaEventId, meta_pixel_id: '123456789',
+    } } };
+
+    await expect(sdk.purchaseTracking?.browserEventIds(result)).resolves.toEqual({});
+  });
+
+  it.each([
+    ['a removed Pixel', () => jsonResponse({ data: { meta_pixel_id: null } })],
+    ['a different Pixel', () => jsonResponse({ data: { ...settings.data, meta_pixel_id: '987654321' } })],
+    ['an inactive integration', () => jsonResponse({ data: { ...settings.data, purchase_tracking: { meta: false, ga4: true } } })],
+    ['an unavailable settings endpoint', () => new Response(null, { status: 503 })],
+  ] as const)('skips the receipt Pixel after checking current settings with %s', async (_scenario, refreshSettings) => {
+    page.gtag = vi.fn((_command, _target, _field, complete) => complete('123.456'));
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(settings))
+      .mockResolvedValueOnce(refreshSettings());
+    const sdk = storefront(fetchMock);
+    await sdk.purchaseTracking?.setConsent({ meta: true, ga4: true });
+
+    const receipt = { analytics: { purchase_tracking: {
+      paid: true, event_id: 'CART1', meta: false, meta_event_id: 'META1', meta_pixel_id: '123456789',
+      ga4: createHash('sha256').update('123.456').digest('hex'), ga4_measurement_id: 'G-PURCHASE',
+    } } };
+
+    await expect(sdk.purchaseTracking?.browserEventIds(receipt)).resolves.toEqual({
+      ga4TransactionId: 'CART1', ga4MeasurementId: 'G-PURCHASE',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not pair a cartless paid receipt with a different current GA4 stream', async () => {
+    page.location.href = checkoutPage;
+    page.gtag = vi.fn((_command, _target, _field, complete) => complete('123.456'));
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ data: { name: '#1001' }, analytics: { purchase_tracking: {
+        paid: true, event_id: 'CART1', ga4_measurement_id: 'G-PREVIOUS',
+        ga4: createHash('sha256').update('123.456').digest('hex'),
+      } } }))
+      .mockResolvedValueOnce(jsonResponse(settings));
+    const sdk = storefront(fetchMock);
+    await sdk.purchaseTracking?.setConsent({ ga4: true });
+    const receipt = await sdk.orders.get('CART1');
+
+    await expect(sdk.purchaseTracking?.browserEventIds(receipt)).resolves.toEqual({});
+    expect(call(fetchMock, 1)[0]).toBe(`${BASE}/settings`);
+    expect(page.gtag).not.toHaveBeenCalled();
+  });
+
+  it('withdraws consent for multiple unpaid offline purchases across a reload and retries only unacknowledged providers', async () => {
+    vi.useFakeTimers();
+    let created = 0;
+    const revocations: Array<{ guid: string; body: unknown }> = [];
+    let failSecondMeta = true;
+    const fetchMock = vi.fn(async (url: string, request: RecordedCall) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith('/settings')) {
+        return jsonResponse(settings);
+      }
+      if (path.endsWith('/cart/item')) {
+        return jsonResponse({ data: { guid: `CART${++created}`, items: [] } }, 201);
+      }
+      const guid = path.split('/').slice(-2)[0]!;
+      if (path.endsWith('/checkout')) {
+        return jsonResponse({
+          payment: { state: 'success' },
+          analytics: { purchase_tracking: {
+            paid: false, event_id: guid,
+            revocable: guid === 'CART1' ? { meta: true, ga4: true } : { meta: true },
+          } },
+        });
+      }
+      const body = JSON.parse(request.body);
+      if (!('source_url' in body)) {
+        revocations.push({ guid, body });
+        if (guid === 'CART2' && failSecondMeta) {
+          failSecondMeta = false;
+          return jsonResponse({ message: 'Please retry' }, 503);
+        }
+      }
+      return new Response(null, { status: 204 });
+    });
+    const sdk = storefront(fetchMock);
+    const offline = { customer_email: 'user@example.com', payment_method: 'offline', offline_payment_method: 'bank-transfer' };
+    await sdk.purchaseTracking?.setConsent({ meta: true, ga4: true });
+
+    for (let index = 0; index < 2; index++) {
+      await sdk.cart.addItem({ product_variant_id: 11 });
+      await sdk.checkout.placeOrder(offline);
+      expect(sdk.cart.guid).toBeNull();
+    }
+
+    const otherScopeFetch = vi.fn();
+    await storefront(otherScopeFetch, memoryStorage(), 'other-key').purchaseTracking?.setConsent({ meta: false });
+    await storefront(otherScopeFetch, memoryStorage(), 'pk_test', 'https://other.example.com/api').purchaseTracking?.setConsent({ meta: false });
+    expect(otherScopeFetch).not.toHaveBeenCalled();
+
+    const nextPage = storefront(fetchMock);
+    await nextPage.cart.addItem({ product_variant_id: 12 });
+    await nextPage.purchaseTracking?.setConsent({ meta: false });
+    expect(revocations.filter(({ guid }) => guid !== 'CART3')).toEqual([
+      { guid: 'CART1', body: { meta: { allowed: false } } },
+      { guid: 'CART2', body: { meta: { allowed: false } } },
+    ]);
+    expect(nextPage.cart.guid).toBe('CART3');
+
+    const reloaded = storefront(fetchMock);
+    await reloaded.purchaseTracking?.setConsent({ meta: false });
+    expect(revocations.filter(({ guid }) => guid !== 'CART3')).toHaveLength(2);
+    vi.setSystemTime(Date.now() + 60_000);
+    await reloaded.purchaseTracking?.setConsent({ meta: false });
+    await reloaded.purchaseTracking?.setConsent({ ga4: false });
+    expect(revocations.filter(({ guid }) => guid !== 'CART3').slice(2)).toEqual([
+      { guid: 'CART2', body: { meta: { allowed: false } } },
+      { guid: 'CART1', body: { ga4: { allowed: false } } },
+    ]);
+
+    const noOutstanding = vi.fn();
+    await storefront(noOutstanding).purchaseTracking?.setConsent({ meta: false, ga4: false });
+    expect(noOutstanding).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { method: 'offline', status: { paid: true, event_id: 'CART1', revocable: { meta: true } } },
+    { method: 'dummy', status: { paid: false, event_id: 'CART1', revocable: { meta: true } } },
+    { method: 'offline', status: { paid: false, event_id: 'UNRELATED', revocable: { meta: true } } },
+    { method: 'offline', status: { paid: false, event_id: 'CART1', revocable: {} } },
+    { method: 'offline', status: { paid: false, event_id: 'CART1', meta: false } },
+  ])('leaves out unrelated, paid and unmarked offline purchases from withdrawal', async ({ method, status }) => {
+    const storage = memoryStorage();
+    storage.set('CART1');
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({
+      payment: { state: 'success' }, analytics: { purchase_tracking: status },
+    }));
+    const sdk = storefront(fetchMock, storage);
+
+    await sdk.checkout.placeOrder({ customer_email: 'user@example.com', payment_method: method });
+    await sdk.purchaseTracking?.setConsent({ meta: false, ga4: false });
+
+    expect(sdk.cart.guid).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reapplies an explicit refusal if the pending offline receipt arrives after consent changed', async () => {
+    const storage = memoryStorage();
+    storage.set('CART1');
+    let requestStarted!: () => void;
+    let finishCheckout!: (response: Response) => void;
+    const started = new Promise<void>((resolve) => { requestStarted = resolve; });
+    const response = new Promise<Response>((resolve) => { finishCheckout = resolve; });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(settings))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockImplementationOnce(() => { requestStarted(); return response; })
+      .mockResolvedValueOnce(jsonResponse({ message: 'Checkout is still in progress' }, 503))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const sdk = storefront(fetchMock, storage);
+    await sdk.purchaseTracking?.setConsent({ meta: true, ga4: true });
+
+    const checkout = sdk.checkout.placeOrder({ customer_email: 'user@example.com', payment_method: 'offline' });
+    await started;
+    await sdk.purchaseTracking?.setConsent({ meta: false });
+    finishCheckout(jsonResponse({ payment: { state: 'success' }, analytics: { purchase_tracking: {
+      paid: false, event_id: 'CART1', revocable: { meta: true, ga4: true },
+    } } }));
+    await checkout;
+    await sdk.purchaseTracking?.setConsent({ meta: false });
+
+    expect(sdk.cart.guid).toBeNull();
+    const [url, request] = call(fetchMock, 4);
+    expect(url).toBe(`${BASE}/cart/CART1/purchase-tracking`);
+    expect(JSON.parse(request.body)).toEqual({ meta: { allowed: false } });
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it.each([{ meta: true }, { ga4: true }])('retries the saved offline refusal after reload with choices %j', async (newChoices) => {
+    vi.useFakeTimers();
+    page.location.href = checkoutPage;
+    const storage = memoryStorage();
+    storage.set('CART1');
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ payment: { state: 'success' }, analytics: { purchase_tracking: {
+        paid: false, event_id: 'CART1', revocable: { meta: true, ga4: true },
+      } } }))
+      .mockResolvedValueOnce(jsonResponse({ message: 'Please retry' }, 503))
+      .mockResolvedValueOnce(jsonResponse({ message: 'Unavailable' }, 404))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    const sdk = storefront(fetchMock, storage);
+    await sdk.checkout.placeOrder({ customer_email: 'user@example.com', payment_method: 'offline' });
+    await sdk.purchaseTracking?.setConsent({ meta: false });
+    vi.setSystemTime(Date.now() + 59_999);
+    const reloaded = storefront(fetchMock);
+    await reloaded.purchaseTracking?.setConsent(newChoices);
+    await reloaded.purchaseTracking?.sync();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    vi.setSystemTime(Date.now() + 1);
+    await storefront(fetchMock).purchaseTracking?.setConsent(newChoices);
+    await storefront(fetchMock).purchaseTracking?.setConsent(newChoices);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    vi.setSystemTime(Date.now() + 60_000);
+    await storefront(fetchMock).purchaseTracking?.setConsent(newChoices);
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    for (const index of [1, 2, 3]) {
+      const [url, request] = call(fetchMock, index);
+      expect(url).toBe(`${BASE}/cart/CART1/purchase-tracking`);
+      expect(JSON.parse(request.body)).toEqual({ meta: { allowed: false } });
+    }
+  });
+
+  it('waits for a pending offline refusal when the caller awaits tracking sync', async () => {
+    vi.useFakeTimers();
+    const storage = memoryStorage();
+    storage.set('CART1');
+    let finishWithdrawal!: (reply: Response) => void;
+    let signalWithdrawal!: () => void;
+    const withdrawalStarted = new Promise<void>((resolve) => { signalWithdrawal = resolve; });
+    const pendingWithdrawal = new Promise<Response>((resolve) => { finishWithdrawal = resolve; });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ payment: { state: 'success' }, analytics: { purchase_tracking: {
+        paid: false, event_id: 'CART1', revocable: { meta: true },
+      } } }))
+      .mockResolvedValueOnce(jsonResponse({ message: 'Unavailable' }, 404))
+      .mockImplementationOnce(() => { signalWithdrawal(); return pendingWithdrawal; });
+    const sdk = storefront(fetchMock, storage);
+    await sdk.checkout.placeOrder({ customer_email: 'user@example.com', payment_method: 'offline' });
+    await sdk.purchaseTracking?.setConsent({ meta: false });
+    vi.setSystemTime(Date.now() + 60_000);
+
+    let synced = false;
+    const sync = sdk.purchaseTracking?.sync().then(() => { synced = true; });
+    await withdrawalStarted;
+    await Promise.resolve();
+    expect(synced).toBe(false);
+
+    finishWithdrawal(new Response(null, { status: 204 }));
+    await sync;
+    expect(synced).toBe(true);
+    expect(persisted.size).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('records a refusal before a same-tick grant and does not change the active cart', async () => {
+    vi.useFakeTimers();
+    page.location.href = checkoutPage;
+    const storage = memoryStorage();
+    storage.set('OFFLINE');
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ payment: { state: 'success' }, analytics: { purchase_tracking: {
+        paid: false, event_id: 'OFFLINE', revocable: { meta: true },
+      } } }))
+      .mockResolvedValueOnce(jsonResponse(settings))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(jsonResponse({ message: 'Please retry' }, 503))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const sdk = storefront(fetchMock, storage);
+    await sdk.checkout.placeOrder({ customer_email: 'user@example.com', payment_method: 'offline' });
+    storage.set('ACTIVE');
+    await sdk.purchaseTracking?.setConsent({ meta: true });
+
+    const refusal = sdk.purchaseTracking?.setConsent({ meta: false });
+    expect([...persisted.keys()].some((key) => key.endsWith('.withdrawing.meta.OFFLINE'))).toBe(true);
+    const grant = sdk.purchaseTracking?.setConsent({ meta: true });
+    await Promise.all([refusal, grant]);
+    vi.setSystemTime(Date.now() + 60_000);
+    await sdk.purchaseTracking?.setConsent({ meta: true });
+
+    expect(sdk.cart.guid).toBe('ACTIVE');
+    expect(call(fetchMock, 2)[0]).toBe(`${BASE}/cart/ACTIVE/purchase-tracking`);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    for (const index of [3, 4]) {
+      const [url, request] = call(fetchMock, index);
+      expect(url).toBe(`${BASE}/cart/OFFLINE/purchase-tracking`);
+      expect(JSON.parse(request.body)).toEqual({ meta: { allowed: false } });
+    }
+  });
+
+  it('recovers withdrawal on an authorized offline receipt read with no saved cart', async () => {
+    const analytics = { purchase_tracking: {
+      paid: false, event_id: 'OFFLINE', revocable: { meta: true, ga4: true },
+    } };
+    const receiptFetch = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ data: { name: '#1001' }, analytics }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const sdk = storefront(receiptFetch);
+    await sdk.purchaseTracking?.setConsent({ meta: false, ga4: true });
+    expect(persisted.size).toBe(0);
+    expect(receiptFetch).not.toHaveBeenCalled();
+
+    const receipt = await sdk.orders.get('OFFLINE');
+    await sdk.purchaseTracking?.setConsent({ ga4: true });
+
+    expect(receipt.analytics).toEqual(analytics);
+    expect(sdk.cart.guid).toBeNull();
+    expect(call(receiptFetch, 0)[0]).toBe(`${BASE}/order/OFFLINE`);
+    expect(call(receiptFetch, 1)[0]).toBe(`${BASE}/cart/OFFLINE/purchase-tracking`);
+    expect(JSON.parse(call(receiptFetch, 1)[1].body)).toEqual({ meta: { allowed: false } });
+    expect(receiptFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('only registers withdrawal from authoritative analytics for a matching receipt when tracking is enabled', async () => {
+    const receiptResponse = { data: { name: '#1001' }, analytics: { purchase_tracking: {
+      paid: false, event_id: 'OFFLINE', revocable: { meta: true },
+    } } };
+    const receiptFetch = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(receiptResponse))
+      .mockResolvedValueOnce(jsonResponse(receiptResponse))
+      .mockResolvedValueOnce(jsonResponse({ data: { ...receiptResponse.data, analytics: receiptResponse.analytics } }));
+    const disabled = new CartGenie({ baseUrl: BASE, apiKey: 'pk_test', fetch: receiptFetch as unknown as typeof fetch });
+    await disabled.orders.get('OFFLINE');
+
+    const sdk = storefront(receiptFetch);
+    await sdk.purchaseTracking?.setConsent({ meta: false });
+    await sdk.orders.get('UNRELATED');
+    const legacyReceipt = await sdk.orders.get('OFFLINE');
+    await sdk.purchaseTracking?.setConsent({ meta: false });
+
+    expect(legacyReceipt.analytics).toEqual({});
+    expect(receiptFetch).toHaveBeenCalledTimes(3);
+    expect(persisted.size).toBe(0);
+    expect(sdk.cart.guid).toBeNull();
+  });
+
+  it('preserves unrelated receipt analytics and ignores embedded purchase tracking without an authoritative value', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({
+      data: { name: '#1001', analytics: { legacy_total: 40, purchase_tracking: { paid: true, event_id: 'EMBEDDED', meta: true } } },
+      analytics: { provider_status: 'unknown' },
+    }));
+    const sdk = storefront(fetchMock);
+    const receipt = await sdk.orders.get('CART1');
+
+    expect(receipt).toEqual({ name: '#1001', analytics: { legacy_total: 40, provider_status: 'unknown' } });
   });
 });
 
