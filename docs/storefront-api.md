@@ -168,6 +168,45 @@ Cart response essentials:
 - `checkout.discounts[]` — `{ code, discount_type, messages[] }`; render `messages` when a coupon attaches but does not apply
 - `checkout.coupon_code` — the currently applied code, `null` when none applies
 
+### Subscription renewal
+
+`subscription_renewal` is an optional cart item field. It can appear in `data.items[]` in responses for an open cart, including cart reads, `GET /cart/{cart}/checkout`, and updates that return the refreshed cart after a quantity, address, or jurisdiction change. The field is independent of `?checkout=1`.
+
+This excerpt from `GET /cart/{cart}` shows two units at $12 each per renewal.
+
+```json
+{
+  "data": {
+    "items": [
+      {
+        "quantity": 2,
+        "subscription_renewal": {
+          "interval": "month",
+          "interval_count": 3,
+          "term": "fixed_term",
+          "ends_after": 12,
+          "amount": 24,
+          "currency": "USD",
+          "add_tax": false,
+          "add_shipping": true
+        }
+      }
+    ]
+  }
+}
+```
+
+- `interval` (`day`, `week`, `month`, or `year`) and `interval_count` give the cadence. The example renews every three months.
+- `term` is `renews_until_canceled` or `fixed_term`. For a fixed term, `ends_after` counts all payments including the first checkout payment. For an ongoing subscription it is `null`.
+- `amount` is the unit renewal price multiplied by the line quantity, in major units of `currency`. In the example `24` means $24.00. Format it with `Intl.NumberFormat` using the returned currency code. Recurring items get the same fields when the first and renewal prices are equal.
+- `add_tax` is `true` when tax applies on top of the renewal amount. It is `false` when the price includes tax or the renewal tax rate is zero. `add_shipping` is `true` when shipping applies to the renewal. A selected method with a zero renewal shipping charge returns `false`. An eligible item can return `true` before the shopper selects a method.
+
+When the response includes this field, its value is `null` for a one-time item or when renewal terms are unavailable. A fixed term with a single payment returns only `{ "term": "fixed_term", "ends_after": 1 }`. Suppress renewal text for both cases.
+
+The API omits the field on completed carts and in Place Order responses with a created order or a `payment.state` of `redirect` or `none`. The existing `renews-at` option in `options` remains available for compatibility where it applies. When returned alongside `subscription_renewal`, that option is marked with `is_subscription_renewal: true`.
+
+Shipping-method responses that include a refreshed `cart` carry the field in `cart.items[]`. For a successful `POST /cart/{cart}/wallet-shipping-methods` address update, send `"include_subscription_renewal": true` to request a top-level `renewal_preview.items[]` array. Each entry contains the cart item `id` and its `subscription_renewal` for the wallet address. The response can include this preview for an open cart that contains a subscription. Apply the returned entries by item ID over the saved cart items for display. If the renewal tax quote is unavailable for the wallet address, the preview omits the affected item and the saved renewal terms still apply to its display. Use the standard cart response for checkout totals.
+
 ## Coupons
 
 - Apply: `POST /cart/{cart}/coupon?checkout=1` body `{ "coupon": "SAVE10" }`
