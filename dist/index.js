@@ -1,3 +1,19 @@
+var __typeError = (msg) => {
+  throw TypeError(msg);
+};
+var __accessCheck = (obj, member, msg) => member.has(obj) || __typeError("Cannot " + msg);
+var __privateGet = (obj, member, getter) => (__accessCheck(obj, member, "read from private field"), getter ? getter.call(obj) : member.get(obj));
+var __privateAdd = (obj, member, value) => member.has(obj) ? __typeError("Cannot add the same private member more than once") : member instanceof WeakSet ? member.add(obj) : member.set(obj, value);
+var __privateSet = (obj, member, value, setter) => (__accessCheck(obj, member, "write to private field"), setter ? setter.call(obj, value) : member.set(obj, value), value);
+var __privateWrapper = (obj, member, setter, getter) => ({
+  set _(value) {
+    __privateSet(obj, member, value, setter);
+  },
+  get _() {
+    return __privateGet(obj, member, getter);
+  }
+});
+
 // src/errors.ts
 var CartGenieError = class extends Error {
   constructor(message, status, errors = {}, options = {}) {
@@ -6,7 +22,9 @@ var CartGenieError = class extends Error {
     this.status = status;
     this.errors = errors;
     this.retryAfterSeconds = options.retryAfterSeconds;
+    this.code = options.code;
     this.cause = options.cause;
+    this.data = options.data;
   }
   get isValidationError() {
     return this.status === 422;
@@ -97,8 +115,15 @@ var Http = class {
           Authorization: `Bearer ${this.config.apiKey}`,
           Accept: "application/json",
           ...options.body !== void 0 ? { "Content-Type": "application/json" } : {},
-          ...options.headers ?? {}
+          ...options.headers ?? {},
+          ...options.account?.token ? { "X-CartGenie-Account-Token": options.account.token } : {}
         },
+        ...options.account ? {
+          cache: "no-store",
+          credentials: "omit",
+          redirect: "error",
+          referrerPolicy: "no-referrer"
+        } : {},
         body: options.body !== void 0 ? JSON.stringify(options.body) : void 0,
         signal: options.signal
       });
@@ -119,8 +144,13 @@ var Http = class {
       const message = (json && typeof json === "object" && "message" in json && typeof json.message === "string" ? json.message : void 0) ?? `CartGenie request failed with status ${response.status}`;
       const errors = json && typeof json === "object" && "errors" in json && json.errors && typeof json.errors === "object" ? json.errors : {};
       throw new CartGenieError(message, response.status, errors, {
-        retryAfterSeconds: parseRetryAfter(response.headers.get("Retry-After"))
+        retryAfterSeconds: parseRetryAfter(response.headers.get("Retry-After")),
+        data: options.includeConflictData && response.status === 409 && json && typeof json === "object" && "data" in json ? json.data : void 0,
+        code: json && typeof json === "object" && "code" in json && typeof json.code === "string" ? json.code : void 0
       });
+    }
+    if (!text && options.allowEmpty) {
+      return { status: response.status, body: void 0 };
     }
     if (json === void 0) {
       throw new CartGenieProtocolError(
@@ -144,6 +174,91 @@ function parseRetryAfter(header) {
   }
   const seconds = Number(header);
   return Number.isFinite(seconds) && seconds >= 0 ? seconds : void 0;
+}
+
+// src/account-auth-browser.ts
+var CALLBACK_KEYS = ["cg_account_state", "cg_account_code", "cg_account_error"];
+var MAX_PROOF_AGE_MS = 5 * 6e4;
+function captureAccountAuthorization(browser = window) {
+  const url = new URL(browser.location.href);
+  const params = new URLSearchParams(url.hash.slice(1));
+  if (!CALLBACK_KEYS.some((key) => params.has(key))) return null;
+  const [state, code, error] = CALLBACK_KEYS.map((key) => {
+    const entries = params.getAll(key);
+    params.delete(key);
+    return entries.length === 1 ? entries[0] ?? null : null;
+  });
+  url.hash = params.toString();
+  browser.history.replaceState(browser.history.state, "", url);
+  return { state: state ?? null, code: code ?? null, error: error ?? null };
+}
+var AccountBrowserAuth = class {
+  constructor(options, browser = window) {
+    this.options = options;
+    this.browser = browser;
+  }
+  async start(returnTo = this.browser.location.href) {
+    const current = new URL(this.browser.location.href);
+    const destination = new URL(returnTo, current);
+    if (destination.origin !== current.origin || destination.username || destination.password) {
+      throw new Error("The account return URL must be on this storefront.");
+    }
+    const normalized = storefrontReturnTo(destination);
+    const state = randomHex(this.browser.crypto);
+    const verifier = randomHex(this.browser.crypto);
+    const digest = await this.browser.crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+    const codeChallenge = btoa(String.fromCharCode(...new Uint8Array(digest))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const authorizationUrl = new URL(await this.options.authorize({
+      state,
+      code_challenge: codeChallenge,
+      return_to: normalized
+    }));
+    if (authorizationUrl.origin !== this.options.authorizationOrigin || authorizationUrl.username || authorizationUrl.password) {
+      throw new Error("The account sign-in URL did not match the CartGenie API host.");
+    }
+    const proof = {
+      state,
+      verifier,
+      returnTo: normalized,
+      expiresAt: Date.now() + MAX_PROOF_AGE_MS
+    };
+    this.browser.sessionStorage.setItem(this.options.storageKey, JSON.stringify(proof));
+    this.browser.location.assign(authorizationUrl.href);
+  }
+  async complete(response) {
+    if (response === null) return "no-callback";
+    const proof = this.readProof();
+    if (proof === null || response.state !== proof.state) return "invalid";
+    this.browser.sessionStorage.removeItem(this.options.storageKey);
+    if (response.error && !response.code) return "signed-out";
+    const current = storefrontReturnTo(new URL(this.browser.location.href));
+    if (!response.code || response.error || proof.returnTo !== current) return "invalid";
+    await this.options.exchange({ code: response.code, code_verifier: proof.verifier });
+    return "authenticated";
+  }
+  readProof() {
+    const raw = this.browser.sessionStorage.getItem(this.options.storageKey);
+    if (raw === null) return null;
+    try {
+      const proof = JSON.parse(raw);
+      if (proof && typeof proof.state === "string" && typeof proof.verifier === "string" && typeof proof.returnTo === "string" && typeof proof.expiresAt === "number" && proof.expiresAt > Date.now()) {
+        return proof;
+      }
+    } catch {
+    }
+    this.browser.sessionStorage.removeItem(this.options.storageKey);
+    return null;
+  }
+};
+function storefrontReturnTo(url) {
+  const [id, duplicate] = url.searchParams.getAll("id");
+  url.pathname = url.pathname.replace(/\/+$/, "") || "/";
+  url.search = id && duplicate === void 0 && /^[a-zA-Z0-9]{1,80}$/.test(id) ? `?id=${id}` : "";
+  url.hash = "";
+  return url.href;
+}
+function randomHex(crypto) {
+  return Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 // src/contract.ts
@@ -249,6 +364,226 @@ function placeOrderResultOf(payload, endpoint, status) {
     );
   }
   return payload;
+}
+
+// src/resources/account.ts
+var ROOT = "/account";
+var _credential, _sessionVersion;
+var Account = class {
+  constructor(http, cart, namespace, authorizationOrigin) {
+    this.http = http;
+    this.cart = cart;
+    this.namespace = namespace;
+    this.authorizationOrigin = authorizationOrigin;
+    __privateAdd(this, _credential, null);
+    __privateAdd(this, _sessionVersion, 0);
+  }
+  get hasSession() {
+    return __privateGet(this, _credential) !== null && __privateGet(this, _credential).expiresAt > Date.now();
+  }
+  browserAuth(browser) {
+    return new AccountBrowserAuth({
+      storageKey: `cartgenie.account.authorization.${this.namespace}`,
+      authorizationOrigin: this.authorizationOrigin,
+      authorize: (input) => this.authorize(input),
+      exchange: (input) => this.exchange(input)
+    }, browser);
+  }
+  /** Returns the same result for any valid email address. */
+  async requestLoginLink(email, options = {}) {
+    await this.http.requestRaw("POST", `${ROOT}/auth/link`, {
+      account: {},
+      body: { email },
+      signal: options.signal,
+      allowEmpty: true
+    });
+  }
+  async authorize(input, options = {}) {
+    const path = `${ROOT}/auth/authorize`;
+    const { body, status } = await this.http.requestRaw("POST", path, { account: {}, body: input, signal: options.signal });
+    const url = safeUrl(record(body)?.authorization_url);
+    if (!url || url.origin !== this.authorizationOrigin) {
+      throw new CartGenieProtocolError("CartGenie returned an invalid account authorization URL", status);
+    }
+    return url.href;
+  }
+  /** Exchanges one browser authorization code. The shopper token stays in this instance. */
+  async exchange(input, options = {}) {
+    const version = ++__privateWrapper(this, _sessionVersion)._;
+    __privateSet(this, _credential, null);
+    const { body, status } = await this.http.requestRaw("POST", `${ROOT}/auth/exchange`, {
+      account: {},
+      body: input,
+      signal: options.signal
+    });
+    const response = record(body);
+    if (typeof response?.token !== "string" || !response.token.trim() || response.token.length > 2048 || !Number.isSafeInteger(response.expires_in) || response.expires_in <= 0) {
+      throw new CartGenieProtocolError("CartGenie returned an invalid account session", status);
+    }
+    if (version !== __privateGet(this, _sessionVersion)) throw signInRequired();
+    __privateSet(this, _credential, {
+      token: response.token,
+      expiresAt: Date.now() + response.expires_in * 1e3
+    });
+  }
+  async session(options = {}) {
+    const { body, status } = await this.request("GET", `${ROOT}/session`, options);
+    if (record(body)?.authenticated !== true) {
+      throw new CartGenieProtocolError("CartGenie returned an invalid account session status", status);
+    }
+    return { authenticated: true };
+  }
+  /** Revokes the server session, including when this instance's short-lived credential has expired. */
+  async logout(options = {}) {
+    const version = ++__privateWrapper(this, _sessionVersion)._;
+    const credential = __privateGet(this, _credential);
+    if (credential === null) return;
+    const expiring = { ...credential, expiresAt: 0 };
+    __privateSet(this, _credential, expiring);
+    try {
+      await this.http.requestRaw("DELETE", `${ROOT}/session`, {
+        account: { token: credential.token },
+        signal: options.signal,
+        allowEmpty: true
+      });
+    } catch (error) {
+      if (!(error instanceof CartGenieError && error.status === 401)) throw error;
+    }
+    if (version !== __privateGet(this, _sessionVersion) || __privateGet(this, _credential) !== expiring) return;
+    __privateSet(this, _credential, null);
+    try {
+      if (typeof window !== "undefined") window.localStorage.setItem(this.logoutKey, String(Date.now()));
+    } catch {
+    }
+  }
+  watchLogout(browser, onLogout) {
+    const onStorage = (event) => {
+      if (event.key !== this.logoutKey || event.newValue === null) return;
+      __privateWrapper(this, _sessionVersion)._++;
+      __privateSet(this, _credential, null);
+      onLogout();
+    };
+    browser.addEventListener("storage", onStorage);
+    return () => browser.removeEventListener("storage", onStorage);
+  }
+  listOrders(options = {}) {
+    return this.list(`${ROOT}/orders`, options);
+  }
+  getOrder(ref, options = {}) {
+    return this.data("GET", `${ROOT}/orders/${reference(ref)}`, options);
+  }
+  /** Adds the same available variant and quantity at current prices through the normal cart. */
+  async reorder(orderRef, itemRef, options = {}) {
+    const path = `${ROOT}/orders/${reference(orderRef)}/items/${reference(itemRef)}/reorder`;
+    const { body, status } = await this.request("POST", path, options);
+    const item = record(body);
+    const variant = item?.product_variant_id;
+    const quantity = item?.quantity;
+    if (!positiveInteger(variant) || !positiveInteger(quantity)) {
+      throw new CartGenieProtocolError("CartGenie returned an invalid reorder item", status);
+    }
+    return this.cart.addItem({ product_variant_id: variant, quantity });
+  }
+  getAddresses(options = {}) {
+    return this.data("GET", `${ROOT}/addresses`, options);
+  }
+  updateAddresses(input, options = {}) {
+    return this.data("PATCH", `${ROOT}/addresses`, { ...options, body: input });
+  }
+  listSubscriptions(options = {}) {
+    return this.list(`${ROOT}/subscriptions`, options);
+  }
+  controlSubscription(ref, action, options = {}) {
+    return this.data("POST", `${ROOT}/subscriptions/${reference(ref)}/actions/${reference(action)}`, options);
+  }
+  async paymentPortalUrl(ref, options = {}) {
+    const path = `${ROOT}/subscriptions/${reference(ref)}/actions/update-payment`;
+    const { body, status } = await this.request("POST", path, options);
+    const url = safeUrl(record(body)?.url);
+    if (!url || url.protocol !== "https:") {
+      throw new CartGenieProtocolError("CartGenie returned an invalid payment portal URL", status);
+    }
+    return url.href;
+  }
+  previewRenewal(ref, input, options = {}) {
+    return this.data("POST", `${ROOT}/subscriptions/${reference(ref)}/renewal/preview`, { ...options, body: input });
+  }
+  confirmRenewal(ref, preview, options = {}) {
+    const { action, include_related, items } = preview;
+    const body = {
+      action,
+      include_related,
+      ...action === "reschedule" ? { renewal_date: preview.renewal_date } : {},
+      items: items.map(({ subscription_ref, previous_renewal_at, target_renewal_at }) => ({
+        subscription_ref,
+        previous_renewal_at,
+        target_renewal_at
+      }))
+    };
+    return this.data("POST", `${ROOT}/subscriptions/${reference(ref)}/renewal/confirm`, {
+      ...options,
+      body,
+      includeConflictData: true
+    });
+  }
+  async list(path, options) {
+    const { body, status } = await this.request("GET", path, { signal: options.signal, query: { page: options.page } });
+    const data = arrayOf(body, path, status);
+    const next = record(body)?.next_page;
+    if (next !== null && !positiveInteger(next)) {
+      throw new CartGenieProtocolError("CartGenie returned an invalid account page cursor", status);
+    }
+    return { data, next_page: next };
+  }
+  get logoutKey() {
+    return `cartgenie.account.signed-out.${this.namespace}`;
+  }
+  async data(method, path, options) {
+    const { body, status } = await this.request(method, path, options);
+    return objectOf(body, path, status);
+  }
+  async request(method, path, options) {
+    const credential = __privateGet(this, _credential);
+    const version = __privateGet(this, _sessionVersion);
+    if (!credential || credential.expiresAt <= Date.now()) throw signInRequired();
+    try {
+      const result = await this.http.requestRaw(method, path, { ...options, account: { token: credential.token } });
+      if (version !== __privateGet(this, _sessionVersion) || __privateGet(this, _credential) !== credential || credential.expiresAt <= Date.now()) {
+        throw signInRequired();
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof CartGenieError && error.status === 401 && version === __privateGet(this, _sessionVersion)) {
+        __privateSet(this, _credential, { ...credential, expiresAt: 0 });
+        __privateWrapper(this, _sessionVersion)._++;
+      }
+      throw error;
+    }
+  }
+};
+_credential = new WeakMap();
+_sessionVersion = new WeakMap();
+function reference(value) {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(value)) throw new CartGenieError("Invalid account reference", 0);
+  return value;
+}
+function signInRequired() {
+  return new CartGenieError("Sign in to your account to continue.", 401);
+}
+function record(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
+}
+function positiveInteger(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+function safeUrl(input) {
+  if (typeof input !== "string") return null;
+  try {
+    const url = new URL(input);
+    return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password ? url : null;
+  } catch {
+    return null;
+  }
 }
 
 // src/resources/cart.ts
@@ -858,6 +1193,747 @@ async function payWithWallet(stripe, option, order, placeOrder) {
   return settled;
 }
 
+// src/account-view.ts
+function mountAccountView(root, account, options, render, login = false) {
+  const document = root.ownerDocument;
+  const browser = document.defaultView;
+  if (!browser) throw new Error("Account components require a browser document.");
+  let active;
+  let callback = options.callback === void 0 ? captureAccountAuthorization(browser) : options.callback;
+  let sessionVisible = false;
+  let checking = false;
+  root.classList.add("cg-account");
+  const clear = () => {
+    active?.abort();
+    sessionVisible = false;
+    root.replaceChildren();
+  };
+  const load = async () => {
+    clear();
+    const controller = new AbortController();
+    active = controller;
+    const status = element(document, "p", "Checking your account\u2026", "cg-account-status");
+    status.setAttribute("role", "status");
+    const content = element(document, "div", "", "cg-account-content");
+    const view = {
+      account,
+      document,
+      browser,
+      content,
+      status,
+      signal: controller.signal,
+      options,
+      run: (button, work) => {
+        if (button.disabled || view.signal.aborted) return;
+        button.disabled = true;
+        status.textContent = "";
+        void work().catch((error) => showFailure(view, error)).finally(() => {
+          if (!view.signal.aborted) button.disabled = false;
+        });
+      }
+    };
+    root.append(status, content);
+    const attempt = callback;
+    callback = null;
+    try {
+      const auth = account.browserAuth(browser);
+      const result = await auth.complete(attempt);
+      if (view.signal.aborted) return;
+      if (result === "authenticated" || account.hasSession) {
+        await account.session({ signal: view.signal });
+        if (view.signal.aborted) return;
+        if (login) {
+          if (options.onAuthenticated) options.onAuthenticated();
+          else navigate(view, options.ordersPath ?? "/account/orders");
+          return;
+        }
+        root.prepend(accountNav(view));
+        sessionVisible = true;
+        status.textContent = "";
+        await render(view);
+        return;
+      }
+      if (result === "no-callback") {
+        await auth.start();
+        return;
+      }
+      status.textContent = result === "invalid" ? "The sign-in request expired. Try again." : "";
+      if (login) await render(view);
+      else content.append(signInLink(view));
+    } catch (error) {
+      if (view.signal.aborted) return;
+      showFailure(view, error);
+      if (login && !account.hasSession) await render(view);
+      else if (!content.hasChildNodes()) content.append(signInLink(view));
+    }
+  };
+  const onPageShow = (event) => {
+    if (event.persisted) void load();
+  };
+  const showSignedOut = () => {
+    clear();
+    const link = element(document, "a", "Sign in to your account");
+    link.href = storefrontUrl(browser, options.loginPath ?? "/account/login").href;
+    root.append(link);
+  };
+  const checkSession = async () => {
+    if (document.hidden || !sessionVisible || checking || !active) return;
+    const { signal } = active;
+    checking = true;
+    try {
+      await account.session({ signal });
+    } catch (error) {
+      if (!signal.aborted && error instanceof CartGenieError && error.status === 401) showSignedOut();
+    } finally {
+      checking = false;
+    }
+  };
+  const stopWatching = login ? void 0 : account.watchLogout(browser, showSignedOut);
+  browser.addEventListener("pagehide", clear);
+  browser.addEventListener("pageshow", onPageShow);
+  browser.addEventListener("focus", checkSession);
+  document.addEventListener("visibilitychange", checkSession);
+  void load();
+  return () => {
+    browser.removeEventListener("pagehide", clear);
+    browser.removeEventListener("pageshow", onPageShow);
+    browser.removeEventListener("focus", checkSession);
+    document.removeEventListener("visibilitychange", checkSession);
+    stopWatching?.();
+    clear();
+  };
+}
+function accountNav(view) {
+  const nav = element(view.document, "nav", "", "cg-account-nav");
+  nav.setAttribute("aria-label", "Account");
+  nav.append(
+    internalLink(view, "Orders", view.options.ordersPath ?? "/account/orders"),
+    internalLink(view, "Subscriptions", view.options.subscriptionsPath ?? "/account/subscriptions"),
+    internalLink(view, "Addresses", view.options.addressesPath ?? "/account/addresses")
+  );
+  const logout = element(view.document, "button", "Sign out");
+  logout.type = "button";
+  logout.addEventListener("click", () => view.run(logout, async () => {
+    view.content.replaceChildren();
+    await view.account.logout({ signal: view.signal });
+    navigate(view, view.options.loginPath ?? "/account/login");
+  }));
+  nav.append(logout);
+  return nav;
+}
+function signInLink(view) {
+  return internalLink(view, "Sign in to your account", view.options.loginPath ?? "/account/login");
+}
+function showFailure(view, error) {
+  if (view.signal.aborted) return;
+  if (error instanceof CartGenieError && error.status === 401) {
+    view.content.replaceChildren(signInLink(view));
+    view.status.textContent = "Sign in to your account to continue.";
+    return;
+  }
+  view.status.textContent = accountError(error);
+}
+function accountError(error) {
+  if (error instanceof CartGenieError) {
+    if (error.code === "renewal_group_too_large") return "Clear the related subscriptions checkbox and update this subscription on its own.";
+    if (error.status === 404) return "This information is unavailable.";
+    if (error.status === 409) return "This information changed. Review the details and try again.";
+    if (error.status === 422) return "Check the details and try again.";
+    if (error.status === 429) return "Please wait before trying again.";
+  }
+  return "We could not finish your request. Try again.";
+}
+function element(document, tag, text = "", className = "") {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text) node.textContent = text;
+  return node;
+}
+function internalLink(view, label, path) {
+  const url = storefrontUrl(view.browser, path);
+  const link = element(view.document, "a", label);
+  link.href = url.href;
+  return link;
+}
+function navigate(view, path) {
+  if (!view.signal.aborted) view.browser.location.assign(storefrontUrl(view.browser, path).href);
+}
+function storefrontUrl(browser, path) {
+  const url = new URL(path, browser.location.href);
+  if (url.origin !== browser.location.origin || url.username || url.password) {
+    throw new Error("Account pages must use the current storefront origin.");
+  }
+  return url;
+}
+function externalLink(view, label, address) {
+  const url = externalUrl(address);
+  if (!url) return null;
+  const anchor = element(view.document, "a", label);
+  anchor.href = url.href;
+  anchor.target = "_blank";
+  anchor.rel = "noopener noreferrer";
+  return anchor;
+}
+function image(view, address, title) {
+  const url = externalUrl(address);
+  if (!url) return null;
+  const node = element(view.document, "img");
+  node.src = url.href;
+  node.alt = title;
+  node.loading = "lazy";
+  node.referrerPolicy = "no-referrer";
+  return node;
+}
+function externalUrl(address) {
+  if (!address) return null;
+  try {
+    const url = new URL(address);
+    return (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password ? url : null;
+  } catch {
+    return null;
+  }
+}
+function dateLabel(date, ...timeZones) {
+  if (!date) return "";
+  const value = new Date(date);
+  if (!Number.isFinite(value.getTime())) return "";
+  for (const timeZone of timeZones) {
+    if (!timeZone) continue;
+    try {
+      return value.toLocaleDateString(void 0, { timeZone });
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+    }
+  }
+  return value.toLocaleDateString();
+}
+function stateLabel(state) {
+  if (state === "partial") return "Partially fulfilled";
+  const label = state.replace(/[-_]/g, " ");
+  return label.slice(0, 1).toUpperCase() + label.slice(1);
+}
+function term(list, name, value) {
+  if (value === null || value === void 0 || value === "") return null;
+  const description = element(list.ownerDocument, "dd", String(value));
+  list.append(element(list.ownerDocument, "dt", name), description);
+  return description;
+}
+
+// src/account-subscription-components.ts
+var renewalLabels = {
+  skip_next: "Skip next renewal",
+  reschedule: "Change renewal date"
+};
+var controlLabels = {
+  pause: "Pause",
+  resume: "Resume",
+  cancel: "Cancel subscription"
+};
+function subscriptionCard(view, initial, titleTag = "h2") {
+  const card = element(view.document, "article", "", "cg-account-subscription");
+  const render = (subscription) => {
+    const inline = titleTag === "h4";
+    const heading = element(view.document, titleTag, inline ? "Subscription" : subscription.name);
+    const thumbnail = inline ? null : image(view, subscription.image_url, subscription.name);
+    const fields = element(view.document, "dl");
+    if (!inline) {
+      for (const option of subscription.options) term(fields, option.name, option.value);
+      term(fields, "Quantity", subscription.quantity);
+    }
+    term(fields, "Status", stateLabel(subscription.status));
+    const closed = subscription.status === "canceled" || subscription.status === "ended";
+    const renewalPrice = closed ? null : subscriptionRenewalPrice(subscription);
+    term(
+      fields,
+      renewalPrice === null ? "Price at purchase" : "Renewal price",
+      renewalPrice ?? money(subscription.amount, subscription.currency, subscription.currency_minor_digits)
+    );
+    term(fields, "Frequency", subscription.formatted_interval);
+    term(fields, "Last billed", dateLabel(subscription.last_billed_at, subscription.store_timezone));
+    const nextRenewal = closed ? null : term(fields, "Next renewal", dateLabel(subscription.next_renewal_at, subscription.store_timezone));
+    term(fields, "Payments left", subscription.term_remaining);
+    term(fields, "Ends", dateLabel(subscription.ends_at, subscription.store_timezone));
+    const actions = element(view.document, "div", "", "cg-account-actions");
+    const panel = element(view.document, "div");
+    const apply = async (action) => {
+      const changed = await view.account.controlSubscription(subscription.ref, action, { signal: view.signal });
+      if (!view.signal.aborted) render(changed);
+    };
+    const cancel = () => {
+      const prompt = element(view.document, "p", "Cancel this subscription and stop future renewals?");
+      const confirm = actionButton(view, "Confirm cancellation", (button) => view.run(button, () => apply("cancel")));
+      const dismiss = actionButton(view, "Keep subscription", () => {
+        panel.replaceChildren();
+        actions.hidden = false;
+      });
+      actions.hidden = true;
+      panel.replaceChildren(prompt, confirm, dismiss);
+      confirm.focus();
+    };
+    for (const action of subscription.actions) {
+      if (action === "update-payment") {
+        actions.append(actionButton(view, "Update payment", (button) => view.run(button, async () => {
+          const url = await view.account.paymentPortalUrl(subscription.ref, { signal: view.signal });
+          if (!view.signal.aborted) view.browser.location.assign(url);
+        })));
+      } else if (action === "cancel") {
+        actions.append(actionButton(view, controlLabels.cancel, cancel));
+      } else if (action === "pause" || action === "resume") {
+        actions.append(actionButton(view, controlLabels[action], (button) => view.run(button, () => apply(action))));
+      } else if (action === "skip_next" || action === "reschedule") {
+        actions.append(actionButton(view, renewalLabels[action], () => {
+          actions.hidden = true;
+          panel.replaceChildren(renewalForm(view, subscription, action, () => {
+            panel.replaceChildren();
+            actions.hidden = false;
+          }, (target) => {
+            if (nextRenewal) nextRenewal.textContent = dateLabel(target, subscription.store_timezone);
+          }));
+        }));
+      }
+    }
+    card.replaceChildren(heading, ...thumbnail ? [thumbnail] : [], fields, actions, panel);
+  };
+  render(initial);
+  return card;
+}
+function renewalForm(view, subscription, action, close, updateDate) {
+  const panel = element(view.document, "section", "", "cg-account-renewal");
+  const form = element(view.document, "form");
+  const inputs = element(view.document, "fieldset");
+  inputs.append(element(view.document, "legend", renewalLabels[action]));
+  const date = action === "reschedule" ? element(view.document, "input") : null;
+  if (date) {
+    const label = element(view.document, "label", "New renewal date");
+    date.type = "date";
+    date.required = true;
+    label.append(date);
+    inputs.append(label);
+  }
+  const related = element(view.document, "input");
+  related.type = "checkbox";
+  related.checked = true;
+  const relatedLabel = element(view.document, "label");
+  relatedLabel.append(related, "Include eligible subscriptions with the same renewal date");
+  relatedLabel.hidden = true;
+  const review = element(view.document, "button", "Review change");
+  review.type = "submit";
+  inputs.append(relatedLabel, review);
+  form.append(inputs);
+  const output = element(view.document, "section", "", "cg-account-renewal-result");
+  output.setAttribute("aria-live", "polite");
+  let pending = false;
+  let needsRetry = false;
+  inputs.addEventListener("change", () => output.replaceChildren());
+  const confirmButton = (label, preview) => actionButton(view, label, (button) => view.run(button, () => confirm(preview)));
+  const showPreview = (preview, message) => {
+    if (preview.include_related) relatedLabel.hidden = preview.items.length <= 1;
+    const summary = renewalSummary(view, preview.items, preview.store_timezone, subscription.store_timezone);
+    output.replaceChildren(summary, confirmButton("Confirm", preview));
+    if (message) output.prepend(element(view.document, "p", message));
+  };
+  const confirm = async (preview) => {
+    pending = true;
+    needsRetry = false;
+    inputs.disabled = true;
+    try {
+      const result = await view.account.confirmRenewal(subscription.ref, preview, { signal: view.signal });
+      if (view.signal.aborted) return;
+      const summary = renewalSummary(view, result.items, result.store_timezone, subscription.store_timezone);
+      output.replaceChildren(summary);
+      const updated = result.items.find((item) => item.subscription_ref === subscription.ref && item.status === "succeeded");
+      if (updated) updateDate(updated.target_renewal_at);
+      needsRetry = result.items.some((item) => item.status === "unknown");
+    } catch (error) {
+      if (view.signal.aborted) return;
+      if (error instanceof CartGenieError && error.status === 401) throw error;
+      if (error instanceof CartGenieError && error.status === 409 && error.code !== "subscription_action_in_progress") {
+        const fresh = error.data;
+        if (error.code === "renewal_quote_changed" && Array.isArray(fresh?.items)) {
+          showPreview(fresh, "The renewal details changed. Review the updated dates before confirming.");
+        } else {
+          output.replaceChildren(element(view.document, "p", accountError(error)));
+        }
+        return;
+      }
+      if (error instanceof CartGenieError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429 && error.code !== "subscription_action_in_progress") {
+        output.replaceChildren(element(view.document, "p", accountError(error)));
+        return;
+      }
+      needsRetry = true;
+      output.replaceChildren(element(view.document, "p", "We could not verify the result. Retry the same confirmation."));
+    } finally {
+      pending = false;
+      inputs.disabled = needsRetry;
+      if (needsRetry && !view.signal.aborted) output.append(confirmButton("Retry this confirmation", preview));
+    }
+  };
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (pending || needsRetry) return;
+    view.run(review, async () => {
+      const input = action === "reschedule" ? { action, include_related: related.checked, renewal_date: date?.value ?? "" } : { action, include_related: related.checked };
+      pending = true;
+      inputs.disabled = true;
+      output.replaceChildren();
+      try {
+        const preview = await view.account.previewRenewal(subscription.ref, input, { signal: view.signal });
+        if (!view.signal.aborted) showPreview(preview);
+      } catch (error) {
+        if (error instanceof CartGenieError && error.status === 401) throw error;
+        if (error instanceof CartGenieError && error.code === "renewal_group_too_large") relatedLabel.hidden = false;
+        if (!view.signal.aborted) output.append(element(view.document, "p", accountError(error)));
+      } finally {
+        pending = false;
+        inputs.disabled = false;
+      }
+    });
+  });
+  related.addEventListener("change", () => output.replaceChildren());
+  panel.append(form, output, actionButton(view, "Close", () => {
+    if (pending || needsRetry) {
+      view.status.textContent = "Check the renewal result before closing.";
+      return;
+    }
+    close();
+  }));
+  return panel;
+}
+function renewalSummary(view, items, timezone, subscriptionTimeZone) {
+  const list = element(view.document, "ul");
+  for (const item of items) {
+    const line = element(view.document, "li");
+    const fields = element(view.document, "dl");
+    line.append(element(view.document, "strong", item.name), fields);
+    term(fields, "Previous renewal", dateLabel(item.previous_renewal_at, timezone, subscriptionTimeZone));
+    term(fields, "New renewal", dateLabel(item.target_renewal_at, timezone, subscriptionTimeZone));
+    if ("status" in item) term(fields, "Result", item.message ?? stateLabel(item.status));
+    list.append(line);
+  }
+  return list;
+}
+function subscriptionRenewalPrice(subscription) {
+  const amount = subscription.renewal_amount;
+  return typeof amount === "number" && Number.isSafeInteger(amount) && amount >= 0 ? money(amount, subscription.currency, subscription.currency_minor_digits) : null;
+}
+function money(amount, currency, minorDigits) {
+  return new Intl.NumberFormat(void 0, {
+    style: "currency",
+    currency: currency.toUpperCase(),
+    minimumFractionDigits: minorDigits,
+    maximumFractionDigits: minorDigits
+  }).format(amount / 10 ** minorDigits);
+}
+function actionButton(view, label, run) {
+  const button = element(view.document, "button", label);
+  button.type = "button";
+  button.addEventListener("click", () => run(button));
+  return button;
+}
+
+// src/account-components.ts
+function mountAccountLogin(root, account, options = {}) {
+  return mountAccountView(root, account, options, (view) => {
+    const form = element(view.document, "form");
+    const label = element(view.document, "label", "Email address");
+    const email = element(view.document, "input");
+    email.type = "email";
+    email.name = "email";
+    email.required = true;
+    email.autocomplete = "email";
+    label.append(email);
+    const send = element(view.document, "button", "Email me a sign-in link");
+    send.type = "submit";
+    form.append(label, send);
+    const availableAt = /* @__PURE__ */ new Map();
+    const currentEmail = () => email.value.trim().toLowerCase();
+    let timer = 0;
+    let sending = false;
+    const updateSend = () => {
+      view.browser.clearTimeout(timer);
+      const seconds = Math.ceil(((availableAt.get(currentEmail()) ?? 0) - Date.now()) / 1e3);
+      send.disabled = sending || seconds > 0;
+      send.textContent = seconds > 0 ? `Resend available in ${seconds}s` : availableAt.has(currentEmail()) ? "Resend sign-in link" : "Email me a sign-in link";
+      if (seconds > 0) timer = view.browser.setTimeout(updateSend, 1e3);
+    };
+    view.signal.addEventListener("abort", () => view.browser.clearTimeout(timer), { once: true });
+    email.addEventListener("input", updateSend);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (send.disabled || view.signal.aborted) return;
+      const address = currentEmail();
+      sending = true;
+      updateSend();
+      try {
+        await account.requestLoginLink(address, { signal: view.signal });
+        if (view.signal.aborted) return;
+        availableAt.set(address, Date.now() + 6e4);
+        view.status.textContent = "If your email matches a past order, check your inbox for the sign-in link.";
+      } catch (error) {
+        if (!view.signal.aborted) view.status.textContent = accountError(error);
+      } finally {
+        sending = false;
+        if (!view.signal.aborted) updateSend();
+      }
+    });
+    view.content.append(element(view.document, "h1", "Sign in"), form);
+  }, true);
+}
+function mountAccountOrders(root, account, options = {}) {
+  return mountAccountView(root, account, options, async (view) => {
+    const list = element(view.document, "div", "", "cg-account-list");
+    const more = element(view.document, "button", "Load more");
+    more.type = "button";
+    let nextPage = 1;
+    const load = async () => {
+      if (nextPage === null) return;
+      const page = await account.listOrders({ page: nextPage, signal: view.signal });
+      if (view.signal.aborted) return;
+      page.data.forEach((order) => list.append(orderCard(view, order)));
+      if (nextPage === 1 && page.data.length === 0) list.append(element(view.document, "p", "No orders yet."));
+      nextPage = page.next_page;
+      more.hidden = nextPage === null;
+    };
+    more.hidden = true;
+    more.addEventListener("click", () => view.run(more, load));
+    view.content.append(element(view.document, "h1", "Orders"), list, more);
+    await load();
+  });
+}
+function orderCard(view, order) {
+  const card = element(view.document, "article", "", "cg-account-order");
+  const title = element(view.document, "h2");
+  const path = view.options.orderPath?.(order.ref) ?? `/account/order?id=${encodeURIComponent(order.ref)}`;
+  title.append(internalLink(view, `Order ${order.number}`, path));
+  card.append(title, orderSummary(view, order));
+  const images = element(view.document, "div", "", "cg-account-images");
+  for (const item of order.items) {
+    const node = image(view, item.image_url, item.title);
+    if (node) images.append(node);
+  }
+  if (images.hasChildNodes()) card.append(images);
+  const tracking = externalLink(view, "Track latest shipment", order.tracking_url);
+  if (tracking) card.append(tracking);
+  return card;
+}
+function orderSummary(view, order) {
+  const fields = element(view.document, "dl");
+  term(fields, "Date", dateLabel(order.placed_at));
+  term(fields, "Order status", stateLabel(order.status));
+  term(fields, "Payment status", stateLabel(order.payment_status));
+  term(fields, "Total", order.formatted_total);
+  return fields;
+}
+function mountAccountOrder(root, account, ref, options = {}) {
+  return mountAccountView(root, account, options, async (view) => {
+    const order = await account.getOrder(ref, { signal: view.signal });
+    if (view.signal.aborted) return;
+    view.content.append(element(view.document, "h1", `Order ${order.number}`), orderSummary(view, order));
+    renderShipments(view, order);
+    renderOrderItems(view, order);
+    renderOrderDetails(view, order);
+  });
+}
+function renderShipments(view, order) {
+  if (order.shipments.length === 0) return;
+  const section = element(view.document, "section", "", "cg-account-shipments");
+  section.append(element(view.document, "h2", "Shipments"));
+  for (const shipment of order.shipments) {
+    const card = element(view.document, "article");
+    const fields = element(view.document, "dl");
+    term(fields, "Shipped", dateLabel(shipment.date));
+    term(fields, "Carrier", shipment.carrier);
+    term(fields, "Tracking number", shipment.tracking_number);
+    card.append(fields);
+    const tracking = externalLink(view, "Track shipment", shipment.tracking_url);
+    if (tracking) card.append(tracking);
+    const images = element(view.document, "div", "", "cg-account-images");
+    for (const item of shipment.images) {
+      const node = image(view, item.url, item.alt);
+      if (node) images.append(node);
+    }
+    if (images.hasChildNodes()) card.append(images);
+    section.append(card);
+  }
+  view.content.append(section);
+}
+function renderOrderItems(view, order) {
+  const section = element(view.document, "section", "", "cg-account-items");
+  section.append(element(view.document, "h2", "Items"));
+  for (const item of order.items) {
+    const card = element(view.document, "article");
+    const title = element(view.document, "h3");
+    const product = externalLink(view, item.title, item.product_url);
+    if (product) title.append(product);
+    else title.textContent = item.title;
+    card.append(title);
+    const thumbnail = image(view, item.image_url, item.title);
+    if (thumbnail) card.append(thumbnail);
+    const fields = element(view.document, "dl");
+    for (const option of item.options) term(fields, option.name, option.value);
+    term(fields, "Quantity", item.quantity);
+    term(fields, "Total", item.formatted_total);
+    card.append(fields);
+    for (const url of item.download_urls ?? []) {
+      const download = externalLink(view, "Download", url);
+      if (download) card.append(download);
+    }
+    if (item.can_reorder) {
+      const reorder = element(view.document, "button", "Reorder");
+      reorder.type = "button";
+      reorder.addEventListener("click", () => view.run(reorder, async () => {
+        await view.account.reorder(order.ref, item.ref, { signal: view.signal });
+        if (!view.signal.aborted) view.status.textContent = "Added to your cart.";
+      }));
+      card.append(reorder);
+    }
+    if (item.subscription) card.append(subscriptionCard(view, item.subscription, "h4"));
+    section.append(card);
+  }
+  view.content.append(section);
+}
+function renderOrderDetails(view, order) {
+  const totals = element(view.document, "dl");
+  term(totals, "Subtotal", order.totals.subtotal);
+  term(totals, order.totals.discount_code ? `Discount (${order.totals.discount_code})` : "Discount", order.totals.discount);
+  term(totals, "Shipping", order.totals.shipping);
+  term(totals, "Taxes", order.totals.taxes);
+  term(totals, "Total", order.totals.total);
+  term(totals, "Refunded", order.totals.refund);
+  const customer = element(view.document, "dl", "", "cg-account-customer");
+  term(customer, "Email", order.customer.email);
+  term(customer, "Phone", order.customer.phone);
+  term(customer, "Payment method", order.customer.payment_method);
+  addressTerm(customer, "Address for shipping", order.customer.shipping_address);
+  term(customer, "Shipping method", order.customer.shipping_method);
+  addressTerm(customer, "Address for billing", order.customer.billing_address);
+  view.content.append(
+    element(view.document, "h2", "Order totals"),
+    totals,
+    element(view.document, "h2", "Order details"),
+    customer
+  );
+}
+function addressTerm(list, name, address) {
+  const value = term(list, name, address);
+  if (value) {
+    value.classList.add("cg-account-address-text");
+    value.style.whiteSpace = "pre-line";
+  }
+}
+function mountAccountSubscriptions(root, account, options = {}) {
+  return mountAccountView(root, account, options, async (view) => {
+    const list = element(view.document, "div", "", "cg-account-list");
+    const more = element(view.document, "button", "Load more");
+    more.type = "button";
+    let nextPage = 1;
+    const load = async () => {
+      if (nextPage === null) return;
+      const page = await account.listSubscriptions({ page: nextPage, signal: view.signal });
+      if (view.signal.aborted) return;
+      page.data.forEach((subscription) => list.append(subscriptionCard(view, subscription)));
+      if (nextPage === 1 && page.data.length === 0) list.append(element(view.document, "p", "No subscriptions yet."));
+      nextPage = page.next_page;
+      more.hidden = nextPage === null;
+    };
+    more.hidden = true;
+    more.addEventListener("click", () => view.run(more, load));
+    view.content.append(element(view.document, "h1", "Subscriptions"), list, more);
+    await load();
+  });
+}
+var addressFields = [
+  ["name", "Name", "name"],
+  ["phone", "Phone", "tel"],
+  ["address_line_one", "Street address", "address-line1"],
+  ["address_line_two", "Apartment, suite, etc.", "address-line2"],
+  ["city", "City", "address-level2"],
+  ["state", "State or province", "address-level1"],
+  ["postal_code", "Postal code", "postal-code"],
+  ["country", "Country code", "country"]
+];
+function mountAccountAddresses(root, account, options = {}) {
+  return mountAccountView(root, account, options, async (view) => {
+    const addresses = await account.getAddresses({ signal: view.signal });
+    if (view.signal.aborted) return;
+    view.content.append(
+      element(view.document, "h1", "Saved addresses"),
+      addressForm(view, "shipping_address", addresses.shipping_address),
+      addressForm(view, "billing_address", addresses.billing_address)
+    );
+  });
+}
+var addressFormId = 0;
+function addressForm(view, key, initial) {
+  const purpose = key === "shipping_address" ? "shipping" : "billing";
+  const form = element(view.document, "form", "", "cg-account-address");
+  const fieldset = element(view.document, "fieldset");
+  fieldset.append(element(view.document, "legend", purpose === "shipping" ? "Shipping address" : "Billing address"));
+  const id = ++addressFormId;
+  const inputs = addressFields.map(([name, label, auto]) => {
+    const field = element(view.document, "label", label);
+    const input = element(view.document, "input");
+    input.name = name;
+    input.setAttribute("autocomplete", `${purpose} ${auto}`);
+    input.value = initial?.[name] ?? "";
+    if (name === "phone") input.type = "tel";
+    if (name === "country") {
+      input.pattern = "[A-Za-z]{2}";
+      input.maxLength = 2;
+      input.placeholder = "US";
+    }
+    const error = element(view.document, "p", "", "cg-account-field-error");
+    error.id = `cg-account-${purpose}-${id}-${name}-error`;
+    error.hidden = true;
+    input.setAttribute("aria-describedby", error.id);
+    const showError = (message = "") => {
+      error.textContent = message;
+      error.hidden = !message;
+      if (message) input.setAttribute("aria-invalid", "true");
+      else input.removeAttribute("aria-invalid");
+    };
+    input.addEventListener("input", () => showError());
+    field.append(input);
+    fieldset.append(field, error);
+    return { name, input, showError };
+  });
+  const save = element(view.document, "button", "Save address");
+  save.type = "submit";
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    view.run(save, async () => {
+      const address = {};
+      for (const { name, input, showError } of inputs) {
+        showError();
+        const value = input.value.trim();
+        address[name] = name === "country" ? value.toUpperCase() || null : value || null;
+      }
+      try {
+        const saved = await view.account.updateAddresses({ [key]: address }, { signal: view.signal });
+        if (view.signal.aborted) return;
+        for (const { name, input } of inputs) input.value = saved[key]?.[name] ?? "";
+        view.status.textContent = "Address saved.";
+      } catch (error) {
+        if (view.signal.aborted) return;
+        if (!(error instanceof CartGenieError && error.isValidationError)) throw error;
+        let firstInvalid;
+        for (const { name, input, showError } of inputs) {
+          const message = error.errors[`${key}.${name}`]?.[0];
+          if (message) {
+            showError(message);
+            firstInvalid ?? (firstInvalid = input);
+          }
+        }
+        if (!firstInvalid) throw error;
+        firstInvalid.focus();
+      }
+    });
+  });
+  fieldset.append(save);
+  form.append(fieldset);
+  return form;
+}
+
 // src/index.ts
 var DEFAULT_BASE_URL = "https://dash.cartgenie.com/api";
 var CartGenie = class {
@@ -868,12 +1944,14 @@ var CartGenie = class {
       apiKey: config.apiKey,
       fetch: config.fetch
     });
-    const storage = config.storage ?? defaultStorage(fingerprint(`${baseUrl}|${config.apiKey}`));
+    const namespace = fingerprint(`${baseUrl}|${config.apiKey}`);
+    const storage = config.storage ?? defaultStorage(namespace);
     this.products = new Products(http);
     this.categories = new Categories(http);
     this.cart = new CartResource(http, storage);
     this.checkout = new Checkout(http, this.cart);
     this.orders = new Orders(http);
+    this.account = new Account(http, this.cart, namespace, new URL(baseUrl).origin);
   }
 };
 function fingerprint(value) {
@@ -889,7 +1967,13 @@ export {
   CartGenieNetworkError,
   CartGenieProtocolError,
   DEFAULT_BASE_URL,
+  captureAccountAuthorization,
   defaultStorage,
+  mountAccountAddresses,
+  mountAccountLogin,
+  mountAccountOrder,
+  mountAccountOrders,
+  mountAccountSubscriptions,
   parseCheckoutReturn,
   payWithWallet,
   probeWalletSupport,

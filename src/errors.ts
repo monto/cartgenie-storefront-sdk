@@ -7,6 +7,12 @@ export class CartGenieError extends Error {
   /** Parsed Retry-After header (seconds) when the API rate-limited the request (HTTP 429). */
   readonly retryAfterSeconds?: number;
 
+  /** Stable reason supplied by the API when available. */
+  readonly code?: string;
+
+  /** Current data supplied with a conflict when the resource supports it. */
+  readonly data?: unknown;
+
   /** Underlying failure for network errors (the rejected fetch error). */
   readonly cause?: unknown;
 
@@ -14,14 +20,16 @@ export class CartGenieError extends Error {
     message: string,
     status: number,
     errors: Record<string, string[]> = {},
-    options: { cause?: unknown; retryAfterSeconds?: number } = {},
+    options: { cause?: unknown; retryAfterSeconds?: number; code?: string; data?: unknown } = {},
   ) {
     super(message);
     this.name = 'CartGenieError';
     this.status = status;
     this.errors = errors;
     this.retryAfterSeconds = options.retryAfterSeconds;
+    this.code = options.code;
     this.cause = options.cause;
+    this.data = options.data;
   }
 
   get isValidationError(): boolean {
