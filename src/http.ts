@@ -11,6 +11,9 @@ export interface RequestOptions {
   body?: unknown;
   signal?: AbortSignal;
   headers?: Record<string, string>;
+  account?: { token?: string };
+  allowEmpty?: boolean;
+  includeConflictData?: boolean;
 }
 
 /** Per-call options accepted by the public resource methods. */
@@ -68,7 +71,14 @@ export class Http {
           Accept: 'application/json',
           ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
           ...(options.headers ?? {}),
+          ...(options.account?.token ? { 'X-CartGenie-Account-Token': options.account.token } : {}),
         },
+        ...(options.account ? {
+          cache: 'no-store',
+          credentials: 'omit',
+          redirect: 'error',
+          referrerPolicy: 'no-referrer',
+        } : {}),
         body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
         signal: options.signal,
       });
@@ -101,9 +111,16 @@ export class Http {
 
       throw new CartGenieError(message, response.status, errors, {
         retryAfterSeconds: parseRetryAfter(response.headers.get('Retry-After')),
+        data: options.includeConflictData && response.status === 409 && json && typeof json === 'object' && 'data' in json
+          ? json.data
+          : undefined,
+        code: json && typeof json === 'object' && 'code' in json && typeof json.code === 'string' ? json.code : undefined,
       });
     }
 
+    if (!text && options.allowEmpty) {
+      return { status: response.status, body: undefined };
+    }
     if (json === undefined) {
       throw new CartGenieProtocolError(
         `CartGenie returned status ${response.status} for ${url.pathname} but the body was not valid JSON`,

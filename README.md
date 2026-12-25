@@ -340,6 +340,32 @@ controller.abort();
 const order = await cartgenie.orders.get(orderId); // id from a confirmation deep-link or webhook payload
 ```
 
+## Customer accounts
+
+Use `cartgenie.account` for sign-in links, order history and reorder, saved addresses, and subscription self-service. The SDK keeps the shopper credential in memory per instance and uses CartGenie's hosted sign-in to restore it on a new page. Account responses contain shopper data. Serve account pages over HTTPS and keep account routes out of page caches, replay capture, and analytics that collect page content.
+
+Mount a component on each corresponding storefront route. The components render ordinary HTML with `cg-account-*` classes for styling. Capture the authorization response before running other page scripts.
+
+```ts
+import { CartGenie, captureAccountAuthorization, mountAccountLogin } from '@cartgenie/storefront';
+
+const callback = captureAccountAuthorization();
+const cartgenie = new CartGenie({ apiKey });
+const root = document.querySelector<HTMLElement>('#account');
+
+if (root) {
+  mountAccountLogin(root, cartgenie.account, { callback });
+}
+```
+
+The other component exports are `mountAccountOrders`, `mountAccountOrder` (takes the account order reference), `mountAccountSubscriptions`, and `mountAccountAddresses`. Default routes are under `/account`. Call the function returned by a mount when your application unmounts that screen. Set the route options to match your storefront's registered account paths.
+
+For your own UI, use `requestLoginLink(email)`, `browserAuth().start()` and `browserAuth().complete(callback)`. After sign-in, use `listOrders()`, `getOrder(ref)`, `reorder(orderRef, itemRef)`, `getAddresses()` and `updateAddresses(fields)`. Use a new SDK instance per server request. The browser helpers use Web Crypto and keep only the short-lived authorization proof in the current tab's session storage.
+
+For renewal changes, call `previewRenewal(subscriptionRef, input)` and show the current and proposed renewal dates for each affected subscription. Pass that preview to `confirmRenewal(subscriptionRef, preview)` and display each subscription's result. If the server returns a changed preview in the `409` error's `data` field, ask the shopper to review it before confirming again. If the response is lost or a result is `unknown`, retry with the same preview. Use `logout()` to revoke the session server-side.
+
+[Read the customer account API contract](docs/storefront-api.md#customer-accounts).
+
 ## Stale carts
 
 A stored cart guid can stop resolving — a completed checkout finalizes it, or it expires. Any cart call that gets a `404` for the stored guid clears it automatically, and the next `cart.addItem(...)` transparently starts a fresh cart, so a shopper is never stuck with a "cart not found" after ordering. `cart.get()` / `updateItem` / `removeItem` / `removeCoupon` still surface the `404` as a `CartGenieError` (the stored guid is already cleared) — treat it as "the cart is gone, show an empty cart".

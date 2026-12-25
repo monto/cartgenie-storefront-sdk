@@ -1,4 +1,5 @@
 import { Http } from './http';
+import { Account } from './resources/account';
 import { CartResource } from './resources/cart';
 import { Categories } from './resources/categories';
 import { Checkout } from './resources/checkout';
@@ -25,6 +26,7 @@ export class CartGenie {
   readonly cart: CartResource;
   readonly checkout: Checkout;
   readonly orders: Orders;
+  readonly account: Account;
 
   constructor(config: CartGenieConfig) {
     const baseUrl = config.baseUrl ?? DEFAULT_BASE_URL;
@@ -35,13 +37,15 @@ export class CartGenie {
     });
     // Namespace covers host AND key: the same key against staging and
     // production on one origin must not share a cart.
-    const storage = config.storage ?? defaultStorage(fingerprint(`${baseUrl}|${config.apiKey}`));
+    const namespace = fingerprint(`${baseUrl}|${config.apiKey}`);
+    const storage = config.storage ?? defaultStorage(namespace);
 
     this.products = new Products(http);
     this.categories = new Categories(http);
     this.cart = new CartResource(http, storage);
     this.checkout = new Checkout(http, this.cart);
     this.orders = new Orders(http);
+    this.account = new Account(http, this.cart, namespace, new URL(baseUrl).origin);
   }
 }
 
@@ -69,6 +73,14 @@ export type {
   WalletPaymentRequestOptions,
 } from './wallets';
 export type { CallOptions } from './http';
+export { captureAccountAuthorization } from './account-auth-browser';
+export type { AccountBrowser, AccountAuthorizationResponse } from './account-auth-browser';
+export type * from './account-types';
+export {
+  mountAccountLogin, mountAccountOrders, mountAccountOrder,
+  mountAccountSubscriptions, mountAccountAddresses,
+} from './account-components';
+export type { AccountComponentOptions } from './account-components';
 export { defaultStorage } from './storage';
 export type { CartStorage } from './storage';
 export type { ListCategoriesOptions } from './resources/categories';

@@ -825,6 +825,48 @@ After `success`, discard the stored cart guid — the cart is finalized and must
 
 Headless orders use the shopper-entered shipping address and skip carrier address verification. Required address fields and country and region rules still apply.
 
+## Customer accounts
+
+The storefront `Authorization` header identifies the store. Private account requests additionally send `X-CartGenie-Account-Token` with the short-lived shopper credential. This credential belongs to the signed-in shopper and store. Keep it in memory, omit it from URLs and logs, and keep account responses out of browser caches, shared caches, and replay recordings. An expired or missing session answers `401`. Unknown and inaccessible order and subscription references answer `404`.
+
+### Sign-in and session
+
+| Request | Body | Response |
+| --- | --- | --- |
+| `POST /account/auth/link` | `{ email }` | `202` with the same outcome for any valid email address |
+| `POST /account/auth/authorize` | `{ state, code_challenge, return_to }` | `{ authorization_url }`, a hosted HTTPS URL on the API origin |
+| `POST /account/auth/exchange` | `{ code, code_verifier }` | `{ token, expires_in }`, with expiration in seconds |
+| `GET /account/session` | | `{ authenticated: true }` |
+| `DELETE /account/session` | | Revokes the session |
+
+The first three routes use the storefront key. Start authorization with a fresh tab-bound state and PKCE SHA-256 challenge. Navigate to the returned authorization URL with a top-level redirect. It returns to your registered storefront page with `cg_account_state` and either `cg_account_code` or `cg_account_error` in the fragment. Use a clean callback path. The order detail callback can include the alphanumeric order reference as `?id=...`. Capture and clean the fragment before other scripts read it. Exchange a code only after matching its state to the request. An order customer can follow the emailed link to start a hosted session. Browser navigation through the hosted authorization page can restore it after reload or when moving between account pages.
+
+### Orders and addresses
+
+| Request | Response |
+| --- | --- |
+| `GET /account/orders?page=1` | `{ data, next_page }` with recent orders. `next_page` is a page number or null. |
+| `GET /account/orders/{ref}` | `{ data }` with order details, including items, shipments, totals, and billing and shipping information from that order. |
+| `POST /account/orders/{ref}/items/{itemRef}/reorder` | `{ product_variant_id, quantity }` for a currently purchasable variant. Send these fields to the standard cart add endpoint. |
+| `GET /account/addresses` | `{ data: { shipping_address, billing_address } }` with either address allowed to be null. |
+| `PATCH /account/addresses` | Send one or both address keys. The response contains both saved addresses. |
+
+An order item's optional `download_urls` array contains the files saved at purchase for an eligible paid order. Render a Download link for each URL and omit the links when the array is empty or absent.
+
+Address fields are `name`, `phone`, `address_line_one`, `address_line_two`, `city`, `state`, `postal_code`, and `country`. Use a two-letter country code, and the state or province code when applicable. A null address clears that saved entry. Editing a saved address does not change the address on an earlier order.
+
+### Subscriptions and renewals
+
+`GET /account/subscriptions?page=1` returns `{ data, next_page }`. Each subscription includes its `ref`, dates, purchase amount, status, and `actions`. Display `renewal_amount` as the renewal price when supplied. It uses the currency's minor unit and is null when the provider price is unavailable. Show an unavailable state when the field is null or absent. Render the available actions from that list. `POST /account/subscriptions/{ref}/actions/{action}` accepts `pause`, `resume`, `cancel`, and `update-payment`. The payment action returns a hosted `{ url }`. The other three return `{ data }` with the updated subscription.
+
+Use `store_timezone` to display renewal dates. Fall back to the subscription's time zone and then the shopper's local time zone when the preview's time zone is unavailable.
+
+1. Request a preview with `POST /account/subscriptions/{ref}/renewal/preview`. Send `{ action, include_related }` and `renewal_date` as `YYYY-MM-DD` for `reschedule`. The supported actions are `skip_next` and `reschedule`. The `data` response includes the action, grouping, store time zone and affected subscriptions with their previous and proposed dates.
+2. Show each subscription's name and both dates. After the shopper confirms, send the same action, grouping and reschedule date to `POST /account/subscriptions/{ref}/renewal/confirm`. Include `items` with each `subscription_ref`, `previous_renewal_at` and `target_renewal_at` exactly as returned. Keep the timestamps as strings.
+3. A `409` with code `renewal_quote_changed` and a fresh preview in `data` requires another review before confirming. On success, render each item's `status` (`succeeded`, `failed` or `unknown`) and any `message`.
+4. A renewal request includes up to 10 subscriptions. If a related group exceeds that limit, the API returns `409 renewal_group_too_large`. Let the shopper clear `include_related` and review the selected subscription on its own.
+5. After a transport failure, `subscription_action_in_progress`, or an `unknown` result, retry the same confirmation with the original dates and subscriptions.
+
 ## Going live with real payments
 
 The `dummy` gateway is the store's test mode: while it is enabled, real gateways (Stripe, PayPal) are hidden from payment-methods so no live charge can happen. To switch a store to real payments the merchant does it in the CartGenie dashboard — Settings → Payment Gateways: connect Stripe (and/or PayPal), then disable the Dummy gateway. The storefront needs no code change — the payment-methods response starts returning the real gateways and their `payload` / `data.methods`, and the same checkout flow applies.

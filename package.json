@@ -35,7 +35,7 @@
     "build": "tsup src/index.ts --format esm,cjs --dts --clean",
     "prepack": "npm run build",
     "prepare": "npm run build",
-    "test": "vitest run tests/cartgenie.test.ts",
+    "test": "vitest run tests/cartgenie.test.ts tests/customer-account.test.ts",
     "test:smoke": "vitest run tests/smoke.test.ts",
     "typecheck": "tsc --noEmit"
   },
