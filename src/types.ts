@@ -58,6 +58,12 @@ export interface ProductCategory {
   name: string;
 }
 
+export interface ProductCustomField {
+  id: number;
+  label: string;
+  value: string;
+}
+
 export interface Product {
   id: number;
   name: string;
@@ -68,6 +74,8 @@ export interface Product {
   categories?: ProductCategory[];
   /** Store-authored HTML. Present on single-product responses only — the catalog listing omits it. */
   description?: string | null;
+  /** Published display values on single-product responses for enabled Headless stores. */
+  custom_fields?: ProductCustomField[];
   meta_description?: string | null;
   /** Product-level gallery image URLs (variant images live on each variant). */
   gallery?: string[];

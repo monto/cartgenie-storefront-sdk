@@ -118,6 +118,20 @@ GET /product/{slug}
 
 Single product with `description` (rich-text HTML or `null`). The `url` and `categories` fields are provided by the Headless catalog listing and slug-based fetches.
 
+When product custom fields are enabled for a Headless store, this endpoint returns `data.custom_fields`. In the SDK, read `product.custom_fields` from `cartgenie.products.get(slug)`.
+
+```json
+{
+  "custom_fields": [
+    { "id": 42, "label": "SEO Title", "value": "Classic Cotton Tee | Example Store" }
+  ]
+}
+```
+
+`id` identifies the field setting and stays the same when the merchant edits its `label`. `value` is the published display string. The response includes populated `text`, `number`, `email`, `phone`, `link`, `video_link`, `date`, `color`, `option`, and `switch` fields. Dates and switches use display formatting. Values change when the product is republished.
+
+The field is optional. Enabled stores get `[]` when a product has no eligible published values. For an SEO title, configure the field by ID and fall back to the product name when the value is absent.
+
 ### List categories
 
 ```
