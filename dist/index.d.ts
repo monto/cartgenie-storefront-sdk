@@ -97,6 +97,11 @@ interface ProductCategory {
     slug: string;
     name: string;
 }
+interface ProductCustomField {
+    id: number;
+    label: string;
+    value: string;
+}
 interface Product {
     id: number;
     name: string;
@@ -107,6 +112,8 @@ interface Product {
     categories?: ProductCategory[];
     /** Store-authored HTML. Present on single-product responses only — the catalog listing omits it. */
     description?: string | null;
+    /** Published display values on single-product responses for enabled Headless stores. */
+    custom_fields?: ProductCustomField[];
     meta_description?: string | null;
     /** Product-level gallery image URLs (variant images live on each variant). */
     gallery?: string[];
@@ -708,4 +715,4 @@ declare class CartGenie {
     constructor(config: CartGenieConfig);
 }
 
-export { type AddItemInput, type CallOptions, type Cart, type CartDiscount, CartGenie, type CartGenieConfig, CartGenieError, CartGenieNetworkError, CartGenieProtocolError, type CartItem, type CartItemOption, type CartStorage, type Category, type CheckoutAddressInput, type CheckoutBlock, type CheckoutBootstrap, type CheckoutReturn, type CountryOption, DEFAULT_BASE_URL, type ListCategoriesOptions, type ListProductsOptions, type Order, type OrderAddress, type Paginated, type PaymentFieldRules, type PaymentMethod, type PaymentOption, type PaymentOptionKind, type PlaceOrderInput, type PlaceOrderOptions, type PlaceOrderResult, type Product, type ProductCategory, type ProductOption, type ProductOptionValue, type ProductReadOptions, type ProductSort, type ProductVariant, type RegionOption, type ShippingCountryOption, type ShippingMethod, type StripeGatewayData, type StripePaymentRequestLike, type StripeWalletClient, type StripeWalletOptions, type SubscriptionTerms, type WalletCapability, type WalletPaymentMethodEvent, type WalletPaymentRequestOptions, defaultStorage, parseCheckoutReturn, payWithWallet, probeWalletSupport, toPaymentOptions };
+export { type AddItemInput, type CallOptions, type Cart, type CartDiscount, CartGenie, type CartGenieConfig, CartGenieError, CartGenieNetworkError, CartGenieProtocolError, type CartItem, type CartItemOption, type CartStorage, type Category, type CheckoutAddressInput, type CheckoutBlock, type CheckoutBootstrap, type CheckoutReturn, type CountryOption, DEFAULT_BASE_URL, type ListCategoriesOptions, type ListProductsOptions, type Order, type OrderAddress, type Paginated, type PaymentFieldRules, type PaymentMethod, type PaymentOption, type PaymentOptionKind, type PlaceOrderInput, type PlaceOrderOptions, type PlaceOrderResult, type Product, type ProductCategory, type ProductCustomField, type ProductOption, type ProductOptionValue, type ProductReadOptions, type ProductSort, type ProductVariant, type RegionOption, type ShippingCountryOption, type ShippingMethod, type StripeGatewayData, type StripePaymentRequestLike, type StripeWalletClient, type StripeWalletOptions, type SubscriptionTerms, type WalletCapability, type WalletPaymentMethodEvent, type WalletPaymentRequestOptions, defaultStorage, parseCheckoutReturn, payWithWallet, probeWalletSupport, toPaymentOptions };
